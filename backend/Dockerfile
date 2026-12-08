@@ -10,7 +10,7 @@ COPY app ./app
 COPY alembic ./alembic
 
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir ".[agent,export]"
+    pip install --no-cache-dir ".[local]"
 
 EXPOSE 8000
 

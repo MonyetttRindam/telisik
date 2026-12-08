@@ -20,24 +20,23 @@ dependencies = [
     "PyJWT>=2.10.0,<3.0.0",
     "python-multipart>=0.0.18,<1.0.0",
     "httpx>=0.28.0,<1.0.0",
-]
-
-[project.optional-dependencies]
-agent = [
     "langgraph>=0.2.60",
     "langchain-core>=0.3.28",
     "langchain-google-genai>=2.0.8",
     "langchain-groq>=0.2.3",
     "langchain-openai>=0.3.0",
     "e2b-code-interpreter>=1.0.3",
+    "nbformat>=5.10.4",
+    "reportlab>=4.2.5",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+local = [
     "pandas>=2.2.3",
     "openpyxl>=3.1.5",
     "matplotlib>=3.9.2",
     "seaborn>=0.13.2",
-]
-export = [
-    "nbformat>=5.10.4",
-    "reportlab>=4.2.5",
 ]
 dev = [
     "pytest>=8.3.4",
@@ -45,6 +44,9 @@ dev = [
     "aiosqlite>=0.20.0",
     "ruff>=0.8.4",
 ]
+
+[tool.vercel]
+entrypoint = "app.main:app"
 
 [tool.setuptools.packages.find]
 where = ["."]

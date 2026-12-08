@@ -36,6 +36,15 @@ def create_app() -> FastAPI:
     application.include_router(messages_router, prefix="/api")
     application.include_router(exports_router, prefix="/api")
 
+    @application.get("/", tags=["health"])
+    async def root() -> dict[str, str]:
+        return {
+            "service": settings.app_name,
+            "status": "ok",
+            "health": "/api/health",
+            "docs": "/docs",
+        }
+
     return application
 
 

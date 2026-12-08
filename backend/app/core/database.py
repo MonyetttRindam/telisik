@@ -1,6 +1,6 @@
 from collections.abc import AsyncGenerator
 
-from sqlalchemy import text
+from sqlalchemy import pool, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -19,16 +19,21 @@ class Base(DeclarativeBase):
 def build_engine() -> AsyncEngine:
     settings = get_settings()
     connect_args: dict = {}
+    engine_kwargs: dict = {
+        "echo": settings.app_env == "development",
+        "pool_pre_ping": True,
+    }
 
     # Supabase Transaction Pooler (PgBouncer port 6543) tidak mendukung prepared statements
+    # dan sudah mengelola connection pooling sendiri sehingga NullPool optimal untuk serverless.
     if settings.db_use_pgbouncer:
         connect_args["statement_cache_size"] = 0
+        engine_kwargs["poolclass"] = pool.NullPool
 
     return create_async_engine(
         settings.async_database_url,
-        echo=settings.app_env == "development",
-        pool_pre_ping=True,
         connect_args=connect_args,
+        **engine_kwargs,
     )
 
 
