@@ -119,15 +119,21 @@ export default function DashboardPage() {
 
     setUploading(true);
     setUploadStatus("Membuat sesi baru...");
+    let createdSessionId: string | null = null;
     try {
       const baseTitle = file.name.replace(/\.(csv|xlsx|xls)$/i, "").replace(/[_-]+/g, " ").trim();
       const session = await createSession(`Analisis ${baseTitle || "Dataset"}`);
+      createdSessionId = session.id;
 
-      setUploadStatus("Mengunggah dataset & membuat profil otomatis di sandbox...");
+      setUploadStatus("Mengunggah dataset ke cloud storage & membuat profil otomatis...");
       await uploadDataset(session.id, file);
 
       router.push(`/sesi/${session.id}`);
     } catch (err) {
+      // Hapus sesi kosong jika upload gagal agar tidak menumpuk kartu "Belum ada dataset"
+      if (createdSessionId) {
+        deleteSession(createdSessionId).catch(() => undefined);
+      }
       if (!handleAuthRedirect(err)) {
         setError(err instanceof Error ? err.message : "Gagal mengunggah dataset.");
       }

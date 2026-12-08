@@ -173,7 +173,48 @@ export async function deleteSession(sessionId: string): Promise<void> {
 
 // === Datasets (UC-04, UC-05) ===
 
+interface DatasetUploadUrlResponse {
+  mode: "direct" | "proxy";
+  upload_url: string | null;
+  storage_path: string;
+}
+
 export async function uploadDataset(sessionId: string, file: File): Promise<Dataset> {
+  // 1. Minta tiket presigned direct upload ke Supabase Storage (melewati limit 4,5 MB Vercel)
+  const ticket = await apiFetch<DatasetUploadUrlResponse>(
+    `/api/sessions/${sessionId}/datasets/upload-url`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        filename: file.name,
+        file_size: file.size,
+      }),
+    }
+  );
+
+  if (ticket.mode === "direct" && ticket.upload_url) {
+    const putResp = await fetch(ticket.upload_url, {
+      method: "PUT",
+      headers: {
+        "Content-Type": file.type || "application/octet-stream",
+      },
+      body: file,
+    });
+
+    if (!putResp.ok) {
+      throw new Error(`Gagal mengunggah file ke storage (${putResp.status}). Coba ulangi.`);
+    }
+
+    return apiFetch<Dataset>(`/api/sessions/${sessionId}/datasets/complete`, {
+      method: "POST",
+      body: JSON.stringify({
+        storage_path: ticket.storage_path,
+        filename: file.name,
+      }),
+    });
+  }
+
+  // Fallback mode lokal (STORAGE_PROVIDER=local)
   const form = new FormData();
   form.append("file", file);
   return apiFetch<Dataset>(`/api/sessions/${sessionId}/datasets`, {

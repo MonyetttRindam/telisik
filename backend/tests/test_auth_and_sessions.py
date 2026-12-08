@@ -161,6 +161,34 @@ async def test_full_auth_sessions_dataset_sse_and_isolation(tmp_path: Path) -> N
         assert ds_body["column_count"] == 4
         assert ds_body["profile_json"]["summary"]["duplicate_rows_count"] == 0
 
+        # 4b. Cek endpoint upload-url & complete (termasuk tolak path traversal / sesi lain)
+        ticket = client.post(
+            f"/api/sessions/{session_id}/datasets/upload-url",
+            json={"filename": "besar.csv", "file_size": 10 * 1024 * 1024},
+            headers=headers_a,
+        )
+        assert ticket.status_code == 200
+        assert ticket.json()["mode"] == "proxy"  # LocalStorageService -> fallback proxy
+        assert ticket.json()["storage_path"].startswith(f"sessions/{session_id}/datasets/")
+
+        bad_complete = client.post(
+            f"/api/sessions/{session_id}/datasets/complete",
+            json={"storage_path": "sessions/other-session/datasets/steal.csv", "filename": "x.csv"},
+            headers=headers_a,
+        )
+        assert bad_complete.status_code == 400
+
+        # Simulasikan file sudah berada di storage lalu panggil /complete
+        direct_path = ticket.json()["storage_path"]
+        await storage.upload_bytes(direct_path, SALES_CSV, "text/csv")
+        ok_complete = client.post(
+            f"/api/sessions/{session_id}/datasets/complete",
+            json={"storage_path": direct_path, "filename": "besar.csv"},
+            headers=headers_a,
+        )
+        assert ok_complete.status_code == 201, ok_complete.text
+        assert ok_complete.json()["row_count"] == 4
+
         # 5. Kirim pertanyaan via SSE endpoint & cek semua event
         sse_resp = client.post(
             f"/api/sessions/{session_id}/messages",
@@ -189,7 +217,7 @@ async def test_full_auth_sessions_dataset_sse_and_isolation(tmp_path: Path) -> N
         detail = client.get(f"/api/sessions/{session_id}", headers=headers_a)
         assert detail.status_code == 200
         detail_body = detail.json()
-        assert len(detail_body["datasets"]) == 1
+        assert len(detail_body["datasets"]) == 2
         assert len(detail_body["messages"]) == 2
         assistant_msg = detail_body["messages"][1]
         assert assistant_msg["role"] == "assistant"
@@ -203,7 +231,7 @@ async def test_full_auth_sessions_dataset_sse_and_isolation(tmp_path: Path) -> N
         listed = client.get("/api/sessions?q=penjualan", headers=headers_a)
         assert listed.status_code == 200
         assert len(listed.json()) == 1
-        assert listed.json()[0]["dataset_filename"] == "penjualan_q1.csv"
+        assert listed.json()[0]["dataset_filename"] == "besar.csv"
         assert listed.json()[0]["preview_chart_url"] is not None
 
         # 8. Isolasi user lain: user B tidak boleh akses sesi user A

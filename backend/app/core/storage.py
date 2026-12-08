@@ -31,6 +31,10 @@ class StorageService(ABC):
     async def get_download_url(self, object_path: str, expires_in: int = 3600) -> str:
         """Hasilkan URL sementara (signed URL) atau path lokal untuk mengakses file."""
 
+    async def create_signed_upload_url(self, object_path: str) -> str | None:
+        """Hasilkan presigned PUT URL untuk direct upload dari browser (opsional)."""
+        return None
+
 
 class LocalStorageService(StorageService):
     """Storage berbasis folder lokal untuk development sebelum Supabase aktif."""
@@ -134,6 +138,17 @@ class SupabaseStorageService(StorageService):
             resp.raise_for_status()
             signed_path = resp.json()["signedURL"]
         return f"{self.base_url}/storage/v1{signed_path}"
+
+    async def create_signed_upload_url(self, object_path: str) -> str | None:
+        clean = object_path.lstrip("/")
+        url = f"{self.base_url}/storage/v1/object/upload/sign/{self.bucket}/{quote(clean)}"
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(url, headers=self.headers)
+            resp.raise_for_status()
+            rel_url = resp.json()["url"]
+        if rel_url.startswith("/"):
+            return f"{self.base_url}/storage/v1{rel_url}"
+        return f"{self.base_url}/storage/v1/{rel_url}"
 
 
 def get_storage_service() -> StorageService:
