@@ -163,6 +163,6 @@ export type SSEEvent =
         duration_ms: number;
       };
     }
-  | { event: "reviewer_done"; data: { insight: string; verified: boolean; mentor_notes: string | null } }
+  | { event: "reviewer_done"; data: { insight: string; verified: boolean | null; mentor_notes: string | null } }
   | { event: "error"; data: { code: string; message: string } }
   | { event: "done"; data: { message_id: string } };

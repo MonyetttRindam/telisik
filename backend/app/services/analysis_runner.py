@@ -109,34 +109,40 @@ async def stream_session_analysis(
         return stored, download_url
 
     async def run_pipeline() -> None:
-        try:
-            dataset_bytes = await storage.download_bytes(dataset.storage_path)
-            async with sandbox:
+        sandbox_started = False
+
+        async def ensure_sandbox_ready() -> None:
+            nonlocal sandbox_started
+            if not sandbox_started:
+                dataset_bytes = await storage.download_bytes(dataset.storage_path)
                 await sandbox.start(dataset_filename=dataset.filename, dataset_bytes=dataset_bytes)
+                sandbox_started = True
 
-                compiled_graph = build_analysis_graph(
-                    llm=llm,
-                    sandbox=sandbox,
-                    max_code_retries=settings.max_code_retries,
-                    timeout_seconds=settings.sandbox_timeout_seconds,
-                    on_event=on_event,
-                    on_persist_step=on_persist_step,
-                    on_upload_chart=on_upload_chart,
-                )
+        try:
+            compiled_graph = build_analysis_graph(
+                llm=llm,
+                sandbox=sandbox,
+                max_code_retries=settings.max_code_retries,
+                timeout_seconds=settings.sandbox_timeout_seconds,
+                on_event=on_event,
+                on_persist_step=on_persist_step,
+                on_upload_chart=on_upload_chart,
+                ensure_sandbox_ready=ensure_sandbox_ready,
+            )
 
-                initial_state: AgentState = {
-                    "session_id": str(session.id),
-                    "assistant_message_id": str(assistant_msg.id),
-                    "user_query": user_query,
-                    "mentor_mode": mentor_mode,
-                    "dataset_filename": dataset.filename,
-                    "profile_json": dataset.profile_json or {},
-                    "chat_history": chat_history,
-                    "verification_retries": 0,
-                    "needs_reviewer_revision": False,
-                }
+            initial_state: AgentState = {
+                "session_id": str(session.id),
+                "assistant_message_id": str(assistant_msg.id),
+                "user_query": user_query,
+                "mentor_mode": mentor_mode,
+                "dataset_filename": dataset.filename,
+                "profile_json": dataset.profile_json or {},
+                "chat_history": chat_history,
+                "verification_retries": 0,
+                "needs_reviewer_revision": False,
+            }
 
-                final_state = await compiled_graph.ainvoke(initial_state)
+            final_state = await compiled_graph.ainvoke(initial_state)
 
             assistant_msg.content = str(final_state.get("final_insight", "")).strip()
             session.updated_at = datetime.now(UTC)
@@ -150,6 +156,8 @@ async def stream_session_analysis(
             await queue.put(("error", {"code": "ANALYSIS_FAILED", "message": err_msg}))
             await queue.put(("done", {"message_id": str(assistant_msg.id)}))
         finally:
+            if sandbox_started:
+                await sandbox.close()
             await queue.put(_STREAM_END)
 
     worker_task = asyncio.create_task(run_pipeline())

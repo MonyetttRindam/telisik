@@ -2,7 +2,7 @@ import base64
 import time
 from pathlib import Path
 
-from app.sandbox.base import ExecutionResult, SandboxRunner
+from app.sandbox.base import ExecutionResult, SandboxRunner, build_sandbox_preamble
 from app.sandbox.local_runner import _truncate
 
 
@@ -45,21 +45,18 @@ class E2BSandboxRunner(SandboxRunner):
         if self._sandbox is None or self._remote_data_path is None:
             raise RuntimeError("E2B Sandbox belum diinisialisasi. Panggil start() terlebih dahulu.")
 
-        wrapped_code = (
-            "import os\n"
-            "os.chdir('/workspace')\n"
-            "import matplotlib\n"
-            "matplotlib.use('Agg')\n"
-            "import matplotlib.pyplot as plt\n"
-            "plt.show = lambda *args, **kwargs: None\n"
-            f"DATA_PATH = os.environ['TELISIK_DATA_PATH']\n\n"
-            f"{code}\n"
-        )
+        preamble = build_sandbox_preamble(data_path=self._remote_data_path, workdir="/workspace")
+        wrapped_code = f"{preamble}\n{code}\n"
 
         start_ts = time.perf_counter()
         try:
             execution = await self._sandbox.run_code(
                 wrapped_code,
+                envs={
+                    "TELISIK_DATA_PATH": self._remote_data_path,
+                    "MPLBACKEND": "Agg",
+                    "PYTHONIOENCODING": "utf-8",
+                },
                 timeout=float(timeout_seconds),
                 request_timeout=float(timeout_seconds) + 15.0,
             )

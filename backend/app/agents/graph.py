@@ -22,6 +22,7 @@ from app.sandbox.base import SandboxRunner
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 ChartUploadCallback = Callable[[int, str, bytes], Awaitable[tuple[str, str]]]
 StepPersistCallback = Callable[[dict[str, Any]], Awaitable[str]]
+SandboxReadyCallback = Callable[[], Awaitable[None]]
 
 CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -87,6 +88,7 @@ def build_analysis_graph(
     on_event: EventCallback | None = None,
     on_persist_step: StepPersistCallback | None = None,
     on_upload_chart: ChartUploadCallback | None = None,
+    ensure_sandbox_ready: SandboxReadyCallback | None = None,
 ):
     """Kompilasi StateGraph LangGraph untuk alur multi-agent Telisik (UC-06 s/d UC-10)."""
 
@@ -122,9 +124,22 @@ def build_analysis_graph(
 
         try:
             parsed = extract_json_object(extract_message_text(raw_resp))
+            raw_mode = str(parsed.get("mode", "analyze")).strip().lower()
             raw_steps = parsed.get("steps", [])
         except (ValueError, json.JSONDecodeError, KeyError, TypeError):
+            raw_mode = "analyze"
             raw_steps = []
+
+        if raw_mode == "chat":
+            return {
+                "route_mode": "chat",
+                "plan": [],
+                "current_step_idx": 0,
+                "current_attempt": 1,
+                "current_code": "",
+                "last_error": None,
+                "step_results": [],
+            }
 
         plan: list[StepPlan] = []
         for idx, item in enumerate(raw_steps[:4], start=1):
@@ -168,6 +183,7 @@ def build_analysis_graph(
         )
 
         return {
+            "route_mode": "analyze",
             "plan": plan,
             "current_step_idx": 0,
             "current_attempt": 1,
@@ -175,6 +191,11 @@ def build_analysis_graph(
             "last_error": None,
             "step_results": [],
         }
+
+    def route_after_planner(state: AgentState) -> str:
+        if state.get("route_mode") == "chat" or not state.get("plan"):
+            return "reviewer"
+        return "coder"
 
     async def coder_node(state: AgentState) -> dict[str, Any]:
         plan = state["plan"]
@@ -230,6 +251,9 @@ def build_analysis_graph(
         step = plan[idx]
         attempt = state.get("current_attempt", 1)
         code = state.get("current_code", "")
+
+        if ensure_sandbox_ready is not None:
+            await ensure_sandbox_ready()
 
         exec_res = await sandbox.run_code(code, timeout_seconds=timeout_seconds)
 
@@ -326,25 +350,36 @@ def build_analysis_graph(
 
     async def reviewer_node(state: AgentState) -> dict[str, Any]:
         start_ts = time.perf_counter()
+        route_mode = state.get("route_mode", "analyze")
         results = state.get("step_results", [])
         mentor_mode = bool(state.get("mentor_mode", False))
         retries = state.get("verification_retries", 0)
         ungrounded = state.get("ungrounded_numbers", [])
 
-        steps_summary = "\n\n".join(
-            f"Langkah {r['step_order']} ({r['status']}, percobaan {r['attempt']}): {r['goal']}\n"
-            f"Kode:\n```python\n{r['code']}\n```\n"
-            f"Output:\n{r['stdout'] if r['status'] == 'success' else r['stderr']}"
-            for r in results
-        )
+        history_lines = [
+            f"- {m.get('role', 'user')}: {m.get('content', '')[:800]}"
+            for m in state.get("chat_history", [])[-6:]
+        ]
+        history_block = "\n".join(history_lines) if history_lines else "(belum ada riwayat)"
 
         prompt_parts = [
-            f"Pertanyaan pengguna: {state['user_query']}",
+            f"route_mode: {route_mode}",
+            f"Dataset aktif: {state.get('dataset_filename', 'dataset.csv')}",
+            f"Pertanyaan/pesan pengguna: {state['user_query']}",
             f"mentor_mode: {str(mentor_mode).lower()}",
-            f"Profil ringkas dataset:\n{json.dumps(state.get('profile_json', {}).get('summary', {}), ensure_ascii=False)}",
-            f"Hasil seluruh langkah eksekusi:\n{steps_summary}",
+            f"Riwayat percakapan terakhir:\n{history_block}",
+            f"Profil dataset:\n{build_compact_profile(state.get('profile_json', {}))}",
         ]
-        if retries > 0 and ungrounded:
+        if results:
+            steps_summary = "\n\n".join(
+                f"Langkah {r['step_order']} ({r['status']}, percobaan {r['attempt']}): {r['goal']}\n"
+                f"Kode:\n```python\n{r['code']}\n```\n"
+                f"Output:\n{r['stdout'] if r['status'] == 'success' else r['stderr']}"
+                for r in results
+            )
+            prompt_parts.append(f"Hasil seluruh langkah eksekusi:\n{steps_summary}")
+
+        if route_mode == "analyze" and retries > 0 and ungrounded:
             prompt_parts.append(
                 "REVISI WAJIB ANTI-HALUSINASI:\n"
                 f"Angka berikut di draf sebelumnya TIDAK ditemukan pada output kode sandbox: {', '.join(ungrounded)}.\n"
@@ -364,7 +399,7 @@ def build_analysis_graph(
             parsed = extract_json_object(text)
             insight = str(parsed.get("insight", "")).strip() or text
             mentor_notes = parsed.get("mentor_notes")
-            if not mentor_mode:
+            if not mentor_mode or route_mode == "chat":
                 mentor_notes = None
             elif mentor_notes is not None:
                 mentor_notes = str(mentor_notes).strip() or None
@@ -372,29 +407,43 @@ def build_analysis_graph(
             insight = text
             mentor_notes = None
 
-        verification = verify_insight_numbers(
-            insight_text=insight,
-            step_stdouts=[r["stdout"] for r in results if r["status"] == "success"],
-            profile_json=state.get("profile_json"),
-            user_query=state["user_query"],
-        )
+        successful_stdouts = [r["stdout"] for r in results if r["status"] == "success"]
 
-        # Jika belum cocok dan belum pernah revisi, biarkan edge routing mengulang Reviewer 1x
-        if not verification.passed and retries < 1:
-            return {
-                "final_insight": insight,
-                "mentor_notes": mentor_notes,
-                "verification_passed": False,
-                "verification_retries": retries + 1,
-                "needs_reviewer_revision": True,
-                "checked_numbers": verification.checked_numbers,
-                "ungrounded_numbers": verification.ungrounded_numbers,
-            }
+        if route_mode == "chat":
+            verified_flag: bool | None = None
+            checked_nums: list[str] = []
+            ungrounded_nums: list[str] = []
+        elif not successful_stdouts:
+            # Semua langkah eksekusi gagal: jangan tampilkan badge terverifikasi hijau palsu
+            verified_flag = False
+            checked_nums = []
+            ungrounded_nums = []
+        else:
+            verification = verify_insight_numbers(
+                insight_text=insight,
+                step_stdouts=successful_stdouts,
+                profile_json=state.get("profile_json"),
+                user_query=state["user_query"],
+            )
+            verified_flag = verification.passed
+            checked_nums = verification.checked_numbers
+            ungrounded_nums = verification.ungrounded_numbers
+
+            if not verification.passed and retries < 1:
+                return {
+                    "final_insight": insight,
+                    "mentor_notes": mentor_notes,
+                    "verification_passed": False,
+                    "verification_retries": retries + 1,
+                    "needs_reviewer_revision": True,
+                    "checked_numbers": checked_nums,
+                    "ungrounded_numbers": ungrounded_nums,
+                }
 
         reviewer_payload = {
-            "verified": verification.passed,
-            "checked_numbers": verification.checked_numbers,
-            "ungrounded_numbers": verification.ungrounded_numbers,
+            "verified": verified_flag,
+            "checked_numbers": checked_nums,
+            "ungrounded_numbers": ungrounded_nums,
             "mentor_notes": mentor_notes,
         }
         await persist_step(
@@ -414,7 +463,7 @@ def build_analysis_graph(
             "reviewer_done",
             {
                 "insight": insight,
-                "verified": verification.passed,
+                "verified": verified_flag,
                 "mentor_notes": mentor_notes,
             },
         )
@@ -422,11 +471,11 @@ def build_analysis_graph(
         return {
             "final_insight": insight,
             "mentor_notes": mentor_notes,
-            "verification_passed": verification.passed,
+            "verification_passed": verified_flag,
             "verification_retries": retries,
             "needs_reviewer_revision": False,
-            "checked_numbers": verification.checked_numbers,
-            "ungrounded_numbers": verification.ungrounded_numbers,
+            "checked_numbers": checked_nums,
+            "ungrounded_numbers": ungrounded_nums,
         }
 
     def route_after_reviewer(state: AgentState) -> str:
@@ -441,7 +490,11 @@ def build_analysis_graph(
     graph.add_node("reviewer", reviewer_node)
 
     graph.add_edge(START, "planner")
-    graph.add_edge("planner", "coder")
+    graph.add_conditional_edges(
+        "planner",
+        route_after_planner,
+        {"coder": "coder", "reviewer": "reviewer"},
+    )
     graph.add_edge("coder", "sandbox")
     graph.add_conditional_edges(
         "sandbox",

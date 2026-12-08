@@ -14,10 +14,25 @@ PROFILER_SCRIPT = f"""
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+ID_LIKE_COL_RE = re.compile(
+    r"(?:^|[_\s\-.])(id|no|nomor|wa|whatsapp|hp|telp|telepon|phone|nim|nik|ktp|kode|code|trx|invoice)(?:$|[_\s\-.])",
+    re.IGNORECASE,
+)
+
+def is_identifier_column(col_name: str, series: pd.Series, total_rows: int) -> bool:
+    if ID_LIKE_COL_RE.search(str(col_name)):
+        return True
+    if total_rows >= 20 and pd.api.types.is_integer_dtype(series):
+        non_null = series.dropna()
+        if len(non_null) > 0 and (non_null.nunique() / len(non_null)) > 0.95 and float(non_null.min()) >= 10000:
+            return True
+    return False
 
 DATA_PATH = os.environ["TELISIK_DATA_PATH"]
 ext = Path(DATA_PATH).suffix.lower()
@@ -80,13 +95,14 @@ for col in df.columns:
     if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
         non_null = series.dropna()
         if len(non_null) > 0:
-            q1 = float(non_null.quantile(0.25))
-            q3 = float(non_null.quantile(0.75))
-            iqr = q3 - q1
-            if iqr > 0:
-                col_outliers = (series < (q1 - 1.5 * iqr)) | (series > (q3 + 1.5 * iqr))
-                outlier_count = int(col_outliers.sum())
-                outlier_row_mask = outlier_row_mask | col_outliers.fillna(False)
+            if not is_identifier_column(str(col), series, row_count):
+                q1 = float(non_null.quantile(0.25))
+                q3 = float(non_null.quantile(0.75))
+                iqr = q3 - q1
+                if iqr > 0:
+                    col_outliers = (series < (q1 - 1.5 * iqr)) | (series > (q3 + 1.5 * iqr))
+                    outlier_count = int(col_outliers.sum())
+                    outlier_row_mask = outlier_row_mask | col_outliers.fillna(False)
             stats = {{
                 "min": clean_val(non_null.min()),
                 "max": clean_val(non_null.max()),

@@ -6,7 +6,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from app.sandbox.base import ExecutionResult, SandboxRunner
+from app.sandbox.base import ExecutionResult, SandboxRunner, build_sandbox_preamble
 
 MAX_OUTPUT_CHARS = 20_000
 SAFE_ENV_KEYS = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE")
@@ -63,14 +63,7 @@ class LocalSubprocessRunner(SandboxRunner):
             p.name: p.stat().st_mtime_ns for p in self._workdir.glob("*.png") if p.is_file()
         }
 
-        preamble = (
-            "import os\n"
-            "import matplotlib\n"
-            "matplotlib.use('Agg')\n"
-            "import matplotlib.pyplot as plt\n"
-            "plt.show = lambda *args, **kwargs: None\n"
-            "DATA_PATH = os.environ['TELISIK_DATA_PATH']\n"
-        )
+        preamble = build_sandbox_preamble(data_path=str(self._dataset_path))
         script_path = self._workdir / f"_telisik_step_{self._step_counter}.py"
         script_path.write_text(f"{preamble}\n{code}\n", encoding="utf-8")
 

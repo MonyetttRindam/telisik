@@ -298,6 +298,87 @@ def test_extract_json_handles_raw_newline_inside_string() -> None:
     assert "Penjelasan" in parsed["mentor_notes"]
 
 
+@pytest.mark.asyncio
+async def test_profiler_skips_phone_and_id_columns_and_handles_semicolon_csv() -> None:
+    wa_csv = (
+        b"no;nama;kelas;nomor_wa\n"
+        b"1;Budi;TK-47-01;6281234567890\n"
+        b"2;Ani;TK-47-01;6281298765432\n"
+        b"3;Cici;TK-47-02;6285711122233\n"
+        b"4;Dodi;TK-47-02;62899999999999\n"
+        b"5;Eka;TK-47-01;6281111111111\n"
+    )
+    sandbox = LocalSubprocessRunner()
+    profile = await profile_dataset_in_sandbox("nomor-wa-pendaftar.csv", wa_csv, sandbox)
+    assert profile.row_count == 5
+    assert profile.column_count == 4
+    assert profile.profile_json["summary"]["outlier_rows_count"] == 0
+
+    # Pastikan preamble langsung menyediakan DATA_PATH, os.environ['TELISIK_DATA_PATH'], dan df
+    async with LocalSubprocessRunner() as sb2:
+        await sb2.start("nomor-wa-pendaftar.csv", wa_csv)
+        res = await sb2.run_code(
+            "import os\nprint(bool(os.environ.get('TELISIK_DATA_PATH')), len(df), list(df.columns))"
+        )
+        assert res.success is True, res.stderr
+        assert "True 5 ['no', 'nama', 'kelas', 'nomor_wa']" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_chat_mode_skips_sandbox_for_greetings() -> None:
+    fake_llm = ScriptedFakeLLM(
+        [
+            json.dumps({"mode": "chat", "steps": []}),
+            json.dumps(
+                {
+                    "insight": "Halo! Dataset `nomor-wa-pendaftar.csv` sudah siap dianalisis.",
+                    "mentor_notes": None,
+                }
+            ),
+        ]
+    )
+
+    sandbox_called = False
+
+    async def fail_if_sandbox_started() -> None:
+        nonlocal sandbox_called
+        sandbox_called = True
+        raise AssertionError("Sandbox tidak boleh dinyalakan pada mode chat!")
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def on_event(name: str, data: dict[str, Any]) -> None:
+        events.append((name, data))
+
+    graph = build_analysis_graph(
+        llm=fake_llm,  # type: ignore[arg-type]
+        sandbox=LocalSubprocessRunner(),
+        on_event=on_event,
+        ensure_sandbox_ready=fail_if_sandbox_started,
+    )
+
+    final_state = await graph.ainvoke(
+        {
+            "session_id": str(uuid4()),
+            "assistant_message_id": str(uuid4()),
+            "user_query": "halo",
+            "mentor_mode": False,
+            "dataset_filename": "nomor-wa-pendaftar.csv",
+            "profile_json": {"summary": {}},
+            "chat_history": [],
+            "verification_retries": 0,
+            "needs_reviewer_revision": False,
+        }
+    )
+
+    assert sandbox_called is False
+    assert final_state["route_mode"] == "chat"
+    assert final_state["verification_passed"] is None
+    assert "Halo!" in final_state["final_insight"]
+    assert [e[0] for e in events] == ["reviewer_done"]
+    assert events[0][1]["verified"] is None
+
+
 def test_protected_core_endpoints_require_jwt() -> None:
     client = TestClient(fastapi_app)
     sid = uuid4()

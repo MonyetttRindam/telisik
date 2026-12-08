@@ -359,7 +359,7 @@ export function AssistantTurnCard({ turn }: { turn: AssistantTurnView }) {
                   <span>Dijalankan di sandbox · {secondsLabel} detik</span>
                   {step.status === "error" && (
                     <span className="rounded bg-rose-50 px-1.5 py-0.5 font-medium text-rose-700">
-                      Error — diperbaiki otomatis
+                      {step.attempt >= 3 ? "Gagal setelah 3 percobaan" : "Error — mencoba perbaikan otomatis"}
                     </span>
                   )}
                 </div>
@@ -446,16 +446,21 @@ export function AssistantTurnCard({ turn }: { turn: AssistantTurnView }) {
         </div>
       )}
 
-      {/* 3. Reviewer verification badge */}
-      {turn.verified !== null && (
+      {/* 3. Reviewer verification badge (hanya tampil jika ada langkah kode yang dijalankan) */}
+      {turn.verified !== null && turn.coderSteps.length > 0 && (
         <div className="flex items-center gap-2 pt-1 text-xs">
           <span className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-semibold text-slate-800">
             Reviewer
           </span>
-          {turn.verified ? (
+          {turn.verified && turn.coderSteps.some((s) => s.status === "success") ? (
             <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
               <CheckCircle2 className="h-3.5 w-3.5" />
               Angka di insight cocok dengan hasil kode
+            </span>
+          ) : !turn.coderSteps.some((s) => s.status === "success") ? (
+            <span className="inline-flex items-center gap-1 font-medium text-rose-700">
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Eksekusi kode gagal — jawaban dirangkum dari profil data
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 font-medium text-amber-700">

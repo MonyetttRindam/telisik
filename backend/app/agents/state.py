@@ -30,6 +30,7 @@ class AgentState(TypedDict, total=False):
     chat_history: list[dict[str, str]]
 
     # Planner output
+    route_mode: Literal["chat", "analyze"]
     plan: list[StepPlan]
 
     # Coder + Sandbox loop state
@@ -42,7 +43,7 @@ class AgentState(TypedDict, total=False):
     # Reviewer output
     final_insight: str
     mentor_notes: str | None
-    verification_passed: bool
+    verification_passed: bool | None
     verification_retries: int
     needs_reviewer_revision: bool
     checked_numbers: list[str]
