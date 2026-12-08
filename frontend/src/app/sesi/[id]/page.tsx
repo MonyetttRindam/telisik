@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpenCheck,
+  Cpu,
   Download,
   FileSpreadsheet,
   Loader2,
@@ -28,6 +29,7 @@ import { ProfileModal } from "@/components/workspace/ProfileModal";
 import {
   AuthError,
   createSession,
+  fetchModels,
   formatNumberId,
   getSessionDetail,
   listSessions,
@@ -35,7 +37,7 @@ import {
   uploadDataset,
 } from "@/lib/api";
 import { streamSessionMessage } from "@/lib/sse";
-import type { SessionDetail, SessionSummary } from "@/types/api";
+import type { ModelOption, SessionDetail, SessionSummary } from "@/types/api";
 
 type ChatEntry =
   | { kind: "user"; id: string; content: string }
@@ -65,6 +67,8 @@ export default function WorkspacePage() {
   const [titleDraft, setTitleDraft] = useState("");
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [selectedModelKey, setSelectedModelKey] = useState<string>("");
 
   const handleAuthRedirect = useCallback(
     (err: unknown) => {
@@ -81,14 +85,19 @@ export default function WorkspacePage() {
     setLoading(true);
     setError(null);
     try {
-      const [detail, allSessions] = await Promise.all([
+      const [detail, allSessions, catalog] = await Promise.all([
         getSessionDetail(sessionId),
         listSessions(),
+        fetchModels().catch(() => null),
       ]);
       setSession(detail);
       setTitleDraft(detail.title);
       setMentorMode(detail.mentor_mode);
       setRecentSessions(allSessions);
+      if (catalog) {
+        setModels(catalog.models);
+        setSelectedModelKey((prev) => prev || `${catalog.default_provider}::${catalog.default_model}`);
+      }
 
       const mapped: ChatEntry[] = detail.messages.map((msg) =>
         msg.role === "user"
@@ -240,11 +249,17 @@ export default function WorkspacePage() {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const [chosenProvider, chosenModel] = selectedModelKey.includes("::")
+      ? selectedModelKey.split("::", 2)
+      : [undefined, undefined];
+
     try {
       await streamSessionMessage({
         sessionId,
         content,
         mentorMode,
+        llmProvider: chosenProvider,
+        llmModel: chosenModel,
         signal: controller.signal,
         onEvent: (evt) => {
           switch (evt.event) {
@@ -370,14 +385,39 @@ export default function WorkspacePage() {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowExportModal(true)}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100"
-        >
-          <Download className="h-3.5 w-3.5" />
-          Export hasil
-        </button>
+        <div className="flex shrink-0 items-center gap-2.5">
+          {models.length > 0 && (
+            <div className="relative hidden items-center sm:flex">
+              <Cpu className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
+              <select
+                aria-label="Pilih model AI"
+                value={selectedModelKey}
+                disabled={isStreaming}
+                onChange={(e) => setSelectedModelKey(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white py-1.5 pr-7 pl-8 text-xs font-medium text-slate-800 outline-none transition hover:bg-slate-50 focus:border-slate-900 disabled:opacity-50"
+              >
+                {models.map((m) => (
+                  <option
+                    key={`${m.provider}::${m.model}`}
+                    value={`${m.provider}::${m.model}`}
+                    disabled={!m.available}
+                  >
+                    {m.label} {m.available ? `(${m.tag})` : "(API key belum diatur)"}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowExportModal(true)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export hasil
+          </button>
+        </div>
       </header>
 
       {/* Body: Sidebar kiri + Area Chat */}

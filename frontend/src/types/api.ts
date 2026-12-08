@@ -17,6 +17,20 @@ export interface HealthResponse {
   database_error: string | null;
 }
 
+export interface ModelOption {
+  provider: string;
+  model: string;
+  label: string;
+  tag: string;
+  available: boolean;
+}
+
+export interface ModelsCatalogResponse {
+  default_provider: string;
+  default_model: string;
+  models: ModelOption[];
+}
+
 export interface User {
   id: string;
   name: string;

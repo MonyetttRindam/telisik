@@ -5,6 +5,8 @@ export interface StreamMessageOptions {
   sessionId: string;
   content: string;
   mentorMode: boolean;
+  llmProvider?: string;
+  llmModel?: string;
   onEvent: (event: SSEEvent) => void;
   signal?: AbortSignal;
 }
@@ -17,6 +19,8 @@ export async function streamSessionMessage({
   sessionId,
   content,
   mentorMode,
+  llmProvider,
+  llmModel,
   onEvent,
   signal,
 }: StreamMessageOptions): Promise<void> {
@@ -29,10 +33,16 @@ export async function streamSessionMessage({
     headers.Authorization = `Bearer ${token}`;
   }
 
+  const bodyPayload: Record<string, unknown> = { content, mentor_mode: mentorMode };
+  if (llmProvider && llmModel) {
+    bodyPayload.llm_provider = llmProvider;
+    bodyPayload.llm_model = llmModel;
+  }
+
   const response = await fetch(`${getApiBaseUrl()}/api/sessions/${sessionId}/messages`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ content, mentor_mode: mentorMode }),
+    body: JSON.stringify(bodyPayload),
     signal,
   });
 

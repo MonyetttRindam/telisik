@@ -25,6 +25,13 @@ def test_health_endpoint() -> None:
     assert body["sandbox_provider"] in {"e2b", "local"}
     assert body["database_connected"] is None
 
+    models_resp = client.get("/api/models")
+    assert models_resp.status_code == 200
+    mbody = models_resp.json()
+    assert mbody["default_provider"] in {"gemini", "groq", "openrouter"}
+    assert len(mbody["models"]) >= 3
+    assert all("provider" in m and "model" in m and "available" in m for m in mbody["models"])
+
 
 def test_erd_tables_and_columns_match_design_document() -> None:
     expected = {

@@ -1,8 +1,86 @@
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from app.core.config import get_settings
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCatalogEntry:
+    provider: str
+    model: str
+    label: str
+    tag: str
+
+
+MODEL_CATALOG: tuple[ModelCatalogEntry, ...] = (
+    ModelCatalogEntry("gemini", "gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Cepat · Default"),
+    ModelCatalogEntry("gemini", "gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "Ringan"),
+    ModelCatalogEntry("gemini", "gemini-3.6-flash", "Gemini 3.6 Flash", "Mendalam"),
+    ModelCatalogEntry("groq", "llama-3.3-70b-versatile", "Llama 3.3 70B (Groq)", "Groq"),
+    ModelCatalogEntry("groq", "qwen/qwen3-32b", "Qwen 3 32B (Groq)", "Groq"),
+    ModelCatalogEntry("openrouter", "openrouter/free", "OpenRouter Free Router", "OpenRouter"),
+)
+
+
+def is_provider_configured(provider: str) -> bool:
+    settings = get_settings()
+    key_map = {
+        "gemini": settings.gemini_api_key,
+        "groq": settings.groq_api_key,
+        "openrouter": settings.openrouter_api_key,
+    }
+    return bool(key_map.get(provider.lower(), "").strip())
+
+
+def list_catalog_models() -> list[dict[str, Any]]:
+    """Kembalikan daftar model untuk dropdown UI lengkap dengan status ketersediaan API key."""
+    settings = get_settings()
+    entries = list(MODEL_CATALOG)
+
+    # Jika model default di .env belum ada di katalog bawaan, tetap sertakan di posisi atas
+    if not any(
+        e.provider == settings.llm_provider and e.model == settings.llm_model for e in entries
+    ):
+        entries.insert(
+            0,
+            ModelCatalogEntry(
+                settings.llm_provider,
+                settings.llm_model,
+                f"{settings.llm_model} ({settings.llm_provider})",
+                "Default",
+            ),
+        )
+
+    return [
+        {
+            "provider": e.provider,
+            "model": e.model,
+            "label": e.label,
+            "tag": e.tag,
+            "available": is_provider_configured(e.provider),
+        }
+        for e in entries
+    ]
+
+
+def validate_requested_model(provider: str, model: str) -> tuple[str, str]:
+    """Pastikan model yang dipilih dari UI ada di katalog yang diizinkan dan key-nya tersedia."""
+    norm_provider = provider.strip().lower()
+    norm_model = model.strip()
+    catalog = list_catalog_models()
+    match = next(
+        (m for m in catalog if m["provider"] == norm_provider and m["model"] == norm_model),
+        None,
+    )
+    if match is None:
+        raise ValueError(f"Model '{norm_provider}/{norm_model}' tidak tersedia di katalog Telisik.")
+    if not match["available"]:
+        raise ValueError(
+            f"Provider '{norm_provider}' belum dikonfigurasi (API key belum diisi di server)."
+        )
+    return norm_provider, norm_model
 
 
 def create_chat_model(

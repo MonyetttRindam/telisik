@@ -4,6 +4,7 @@ import type {
   ExportRecord,
   ExportRequest,
   HealthResponse,
+  ModelsCatalogResponse,
   SessionDetail,
   SessionSummary,
   User,
@@ -96,6 +97,10 @@ export async function fetchHealth(checkDb = false): Promise<HealthResponse> {
   return apiFetch<HealthResponse>(`/api/health?check_db=${checkDb ? "true" : "false"}`, {
     cache: "no-store",
   });
+}
+
+export async function fetchModels(): Promise<ModelsCatalogResponse> {
+  return apiFetch<ModelsCatalogResponse>("/api/models", { cache: "no-store" });
 }
 
 // === Auth (UC-01, UC-02) ===

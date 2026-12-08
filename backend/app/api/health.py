@@ -1,10 +1,36 @@
 from fastapi import APIRouter, Query
+from pydantic import BaseModel
 
+from app.agents.llm import list_catalog_models
 from app.core.config import get_settings
 from app.core.database import check_database_connection
 from app.schemas.common import HealthResponse
 
 router = APIRouter(tags=["health"])
+
+
+class ModelOptionOut(BaseModel):
+    provider: str
+    model: str
+    label: str
+    tag: str
+    available: bool
+
+
+class ModelsCatalogResponse(BaseModel):
+    default_provider: str
+    default_model: str
+    models: list[ModelOptionOut]
+
+
+@router.get("/models", response_model=ModelsCatalogResponse)
+async def get_available_models() -> ModelsCatalogResponse:
+    settings = get_settings()
+    return ModelsCatalogResponse(
+        default_provider=settings.llm_provider,
+        default_model=settings.llm_model,
+        models=[ModelOptionOut(**item) for item in list_catalog_models()],
+    )
 
 
 @router.get("/health", response_model=HealthResponse)
