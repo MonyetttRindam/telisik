@@ -52,6 +52,85 @@ export interface AssistantTurnView {
   isStreaming: boolean;
 }
 
+function escapeControlCharsInJsonStrings(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        // skip CR
+      } else if (ch === "\t") {
+        out += "\\t";
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function unwrapLegacyJsonContent(
+  rawInsight: string,
+  existingMentor: string | null
+): { insight: string; mentorNotes: string | null } {
+  const trimmed = rawInsight.trim();
+  if (!trimmed.includes('"insight"')) {
+    return { insight: rawInsight, mentorNotes: existingMentor };
+  }
+
+  // Lepaskan fence ```json ... ``` jika ada
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  // Escape newline mentah HANYA di dalam string JSON agar JSON.parse browser berhasil
+  try {
+    const start = stripped.indexOf("{");
+    const end = stripped.lastIndexOf("}");
+    const jsonSlice = start !== -1 && end > start ? stripped.slice(start, end + 1) : stripped;
+    const parsed = JSON.parse(escapeControlCharsInJsonStrings(jsonSlice));
+    if (parsed && typeof parsed.insight === "string") {
+      const mentor =
+        existingMentor ||
+        (typeof parsed.mentor_notes === "string" && parsed.mentor_notes.trim()
+          ? parsed.mentor_notes.trim()
+          : null);
+      return { insight: parsed.insight.trim(), mentorNotes: mentor };
+    }
+  } catch {
+    // Lanjut ke ekstraksi regex jika JSON terpotong
+  }
+
+  const insightMatch = stripped.match(/"insight"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"mentor_notes"|\s*})/);
+  if (insightMatch) {
+    const insight = insightMatch[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').trim();
+    const mentorMatch = stripped.match(/"mentor_notes"\s*:\s*"([\s\S]*?)"\s*}?/);
+    const mentor =
+      existingMentor ||
+      (mentorMatch ? mentorMatch[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').trim() : null);
+    return { insight, mentorNotes: mentor };
+  }
+
+  return { insight: rawInsight, mentorNotes: existingMentor };
+}
+
 /** Mengubah pesan assistant dari database (Message + AgentStep[]) menjadi view-model UI yang seragam. */
 export function messageToAssistantTurn(message: Message): AssistantTurnView {
   let plannerSteps: PlanItem[] = [];
@@ -95,14 +174,16 @@ export function messageToAssistantTurn(message: Message): AssistantTurnView {
     }
   }
 
+  const unwrapped = unwrapLegacyJsonContent(message.content, mentorNotes);
+
   return {
     id: message.id,
     plannerSteps,
     coderSteps,
     activeCoder: null,
     verified,
-    insight: message.content,
-    mentorNotes,
+    insight: unwrapped.insight,
+    mentorNotes: unwrapped.mentorNotes,
     errorMessage: null,
     isStreaming: false,
   };

@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from app.agents.graph import build_analysis_graph
+from app.agents.graph import build_analysis_graph, extract_json_object
 from app.agents.state import AgentState
 from app.agents.verifier import verify_insight_numbers
 from app.main import app as fastapi_app
@@ -289,6 +289,13 @@ plt.close()
     ]
     # Pastikan prompt revisi ke Reviewer memang menyebut angka halusinasi 888999
     assert "888999" in fake_llm.calls[-1]
+
+
+def test_extract_json_handles_raw_newline_inside_string() -> None:
+    raw = '```json\n{\n  "insight": "Kuartil 7\n5% adalah 4.7432.",\n  "mentor_notes": "Penjelasan\nmentor."\n}\n```'
+    parsed = extract_json_object(raw)
+    assert "4.7432" in parsed["insight"]
+    assert "Penjelasan" in parsed["mentor_notes"]
 
 
 def test_protected_core_endpoints_require_jwt() -> None:

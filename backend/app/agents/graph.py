@@ -28,25 +28,45 @@ JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECA
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
-    """Parse JSON dari respons LLM meskipun dibungkus markdown fence atau teks tambahan."""
+    """Parse JSON dari respons LLM meskipun dibungkus fence atau ada newline mentah di string."""
     text = raw.strip()
     fence_match = JSON_FENCE_RE.search(text)
     if fence_match:
         text = fence_match.group(1).strip()
 
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
+    for candidate in (text,):
+        try:
+            parsed = json.loads(candidate, strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
 
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+        try:
+            parsed = json.loads(text[start : end + 1], strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    # Fallback terakhir: ekstrak field "insight" dan "mentor_notes" jika JSON sedikit rusak/terpotong
+    insight_match = re.search(
+        r'"insight"\s*:\s*"(.*?)"\s*(?:,\s*"mentor_notes"|\s*})',
+        text,
+        re.DOTALL,
+    )
+    if insight_match:
+        insight_raw = insight_match.group(1).replace("\\n", "\n").replace('\\"', '"')
+        mentor_match = re.search(r'"mentor_notes"\s*:\s*"(.*?)"\s*}', text, re.DOTALL)
+        mentor_raw = (
+            mentor_match.group(1).replace("\\n", "\n").replace('\\"', '"')
+            if mentor_match
+            else None
+        )
+        return {"insight": insight_raw, "mentor_notes": mentor_raw}
 
     raise ValueError(f"Respons LLM bukan JSON valid: {raw[:300]}")
 

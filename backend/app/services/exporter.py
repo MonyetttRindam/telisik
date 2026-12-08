@@ -27,6 +27,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from app.agents.graph import extract_json_object
 from app.models.agent_step import AgentStep
 from app.models.dataset import Dataset
 from app.models.enums import AgentName, MessageRole, StepStatus
@@ -96,10 +97,21 @@ def _extract_turns(messages: list[Message]) -> list[TurnBundle]:
                         pass
 
             ordered_coders = [successful_coders[k] for k in sorted(successful_coders.keys())]
+            insight_text = msg.content.strip()
+            if '"insight"' in insight_text:
+                try:
+                    unwrapped = extract_json_object(insight_text)
+                    if isinstance(unwrapped.get("insight"), str):
+                        insight_text = unwrapped["insight"].strip()
+                    if not mentor_notes and isinstance(unwrapped.get("mentor_notes"), str):
+                        mentor_notes = unwrapped["mentor_notes"].strip() or None
+                except ValueError:
+                    pass
+
             turns.append(
                 TurnBundle(
                     question=pending_question or "Analisis Dataset",
-                    insight=msg.content.strip(),
+                    insight=insight_text,
                     planner_steps=planner_steps,
                     coder_steps=ordered_coders,
                     verified=verified,
