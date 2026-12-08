@@ -10,7 +10,7 @@ ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
 PROFILE_START_MARKER = "__TELISIK_PROFILE_START__"
 PROFILE_END_MARKER = "__TELISIK_PROFILE_END__"
 
-PROFILER_SCRIPT = f"""
+PROFILER_SCRIPT = rf"""
 import json
 import math
 import os
