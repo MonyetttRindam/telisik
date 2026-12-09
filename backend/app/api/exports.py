@@ -108,8 +108,26 @@ async def create_session_export(
         file_path=stored_path,
     )
     db.add(export_row)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage.delete(stored_path)
+        except Exception as cleanup_exc:  # noqa: BLE001
+            logger.warning("Gagal membersihkan file export '%s': %s", stored_path, cleanup_exc)
+        raise
     await db.refresh(export_row)
+
+    # Untuk Supabase Storage, berikan direct signed download URL agar export >4,5 MB lolos limit Vercel
+    direct_download_url: str | None = None
+    try:
+        candidate_url = await storage.get_download_url(stored_path, expires_in=900)
+        if candidate_url.startswith(("http://", "https://")):
+            sep = "&" if "?" in candidate_url else "?"
+            direct_download_url = f"{candidate_url}{sep}download=telisik_{slug}.{ext}"
+    except Exception as sign_exc:  # noqa: BLE001
+        logger.warning("Gagal membuat direct download URL export '%s': %s", stored_path, sign_exc)
 
     return ExportOut(
         id=export_row.id,
@@ -117,6 +135,7 @@ async def create_session_export(
         format=export_row.format,
         file_path=export_row.file_path,
         download_url=f"/api/exports/{export_row.id}/download",
+        direct_download_url=direct_download_url,
         created_at=export_row.created_at,
     )
 

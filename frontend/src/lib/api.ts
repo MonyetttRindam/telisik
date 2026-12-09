@@ -35,19 +35,63 @@ export function resolveAssetUrl(url: string | null | undefined): string | null {
   return `${API_BASE_URL}${url.startsWith("/") ? url : `/${url}`}`;
 }
 
+export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const ALLOWED_DATASET_EXTENSIONS = [".csv", ".xlsx"] as const;
+
+export function validateDatasetFile(file: File): string | null {
+  const lower = file.name.toLowerCase();
+  if (!ALLOWED_DATASET_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+    return "Format file tidak didukung. Gunakan file CSV atau Excel (.csv, .xlsx).";
+  }
+  if (file.size <= 0) {
+    return "File dataset kosong.";
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return "Ukuran file melebihi batas maksimal 20 MB.";
+  }
+  return null;
+}
+
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
-  return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
 }
 
 export function setStoredToken(token: string): void {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  try {
+    window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Abaikan jika storage diblokir browser
+  }
 }
 
 export function clearStoredToken(): void {
   if (typeof window === "undefined") return;
-  window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  try {
+    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // Abaikan jika storage diblokir browser
+  }
+}
+
+export function isStoredTokenFresh(): boolean {
+  const token = getStoredToken();
+  if (!token) return false;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(base64)) as { exp?: number };
+    if (typeof payload.exp !== "number") return true;
+    return payload.exp * 1000 > Date.now() + 10_000;
+  } catch {
+    return false;
+  }
 }
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -136,9 +180,22 @@ export async function fetchCurrentUser(): Promise<User> {
 
 // === Sessions (UC-03, UC-09) ===
 
-export async function listSessions(query?: string): Promise<SessionSummary[]> {
-  const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
-  return apiFetch<SessionSummary[]>(`/api/sessions${qs}`, { cache: "no-store" });
+export async function listSessions(
+  query?: string,
+  options: { includePreviews?: boolean; signal?: AbortSignal } = {}
+): Promise<SessionSummary[]> {
+  const params = new URLSearchParams();
+  if (query?.trim()) {
+    params.set("q", query.trim());
+  }
+  if (options.includePreviews === false) {
+    params.set("include_previews", "false");
+  }
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return apiFetch<SessionSummary[]>(`/api/sessions${qs}`, {
+    cache: "no-store",
+    signal: options.signal,
+  });
 }
 
 export async function createSession(
@@ -147,12 +204,18 @@ export async function createSession(
 ): Promise<SessionSummary> {
   return apiFetch<SessionSummary>("/api/sessions", {
     method: "POST",
-    body: JSON.stringify({ title, mentor_mode: mentorMode }),
+    body: JSON.stringify({ title: title.trim().slice(0, 150), mentor_mode: mentorMode }),
   });
 }
 
-export async function getSessionDetail(sessionId: string): Promise<SessionDetail> {
-  return apiFetch<SessionDetail>(`/api/sessions/${sessionId}`, { cache: "no-store" });
+export async function getSessionDetail(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<SessionDetail> {
+  return apiFetch<SessionDetail>(`/api/sessions/${sessionId}`, {
+    cache: "no-store",
+    signal,
+  });
 }
 
 export async function updateSession(
@@ -237,16 +300,29 @@ export async function createExport(
 
 export async function downloadExportFile(
   downloadUrl: string,
-  fallbackFilename: string
+  fallbackFilename: string,
+  directDownloadUrl?: string | null
 ): Promise<void> {
-  const token = getStoredToken();
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  let response: Response;
+
+  if (directDownloadUrl && directDownloadUrl.startsWith("http")) {
+    // Direct download dari Supabase signed URL (melewati limit response 4,5 MB Vercel)
+    response = await fetch(directDownloadUrl);
+  } else {
+    const token = getStoredToken();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const fullUrl = resolveAssetUrl(downloadUrl) || downloadUrl;
+    response = await fetch(fullUrl, { headers });
+    if (response.status === 401) {
+      clearStoredToken();
+      throw new AuthError();
+    }
   }
 
-  const fullUrl = resolveAssetUrl(downloadUrl) || downloadUrl;
-  const response = await fetch(fullUrl, { headers });
   if (!response.ok) {
     throw new Error(`Gagal mengunduh file hasil export (${response.status})`);
   }
@@ -263,7 +339,8 @@ export async function downloadExportFile(
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(objectUrl);
+  // Tunda revoke agar Safari/mobile sempat membaca blob sebelum URL dicabut
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 }
 
 // === Formatters ===

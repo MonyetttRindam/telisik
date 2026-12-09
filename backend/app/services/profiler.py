@@ -6,16 +6,15 @@ from typing import Any
 from app.core.config import get_settings
 from app.sandbox.base import SandboxRunner
 
-ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
+ALLOWED_EXTENSIONS = {".csv", ".xlsx"}
 PROFILE_START_MARKER = "__TELISIK_PROFILE_START__"
 PROFILE_END_MARKER = "__TELISIK_PROFILE_END__"
+PROFILER_MAX_OUTPUT_CHARS = 250_000
 
 PROFILER_SCRIPT = rf"""
 import json
 import math
-import os
 import re
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -24,6 +23,10 @@ ID_LIKE_COL_RE = re.compile(
     r"(?:^|[_\s\-.])(id|no|nomor|wa|whatsapp|hp|telp|telepon|phone|nim|nik|ktp|kode|code|trx|invoice)(?:$|[_\s\-.])",
     re.IGNORECASE,
 )
+MAX_STRING_LEN = 160
+MAX_TOP_KEY_LEN = 80
+MAX_PROFILED_COLUMNS = 100
+MAX_SAMPLE_COLUMNS = 40
 
 def is_identifier_column(col_name: str, series: pd.Series, total_rows: int) -> bool:
     if ID_LIKE_COL_RE.search(str(col_name)):
@@ -34,28 +37,7 @@ def is_identifier_column(col_name: str, series: pd.Series, total_rows: int) -> b
             return True
     return False
 
-DATA_PATH = os.environ["TELISIK_DATA_PATH"]
-ext = Path(DATA_PATH).suffix.lower()
-
-def load_dataframe(path: str, extension: str) -> pd.DataFrame:
-    if extension == ".csv":
-        for encoding in ("utf-8-sig", "utf-8", "latin-1"):
-            try:
-                df = pd.read_csv(path, encoding=encoding)
-                if df.shape[1] == 1:
-                    first_line = Path(path).read_text(encoding=encoding, errors="ignore").splitlines()[:1]
-                    if first_line and ";" in first_line[0]:
-                        df = pd.read_csv(path, encoding=encoding, sep=";")
-                return df
-            except UnicodeDecodeError:
-                continue
-        raise ValueError("Gagal membaca file CSV dengan encoding standar.")
-    elif extension in (".xlsx", ".xls"):
-        return pd.read_excel(path)
-    else:
-        raise ValueError(f"Format file tidak didukung: {{extension}}")
-
-def clean_val(v):
+def clean_val(v, max_len: int = MAX_STRING_LEN):
     if v is None:
         return None
     if isinstance(v, (np.bool_, bool)):
@@ -67,35 +49,69 @@ def clean_val(v):
         if math.isnan(f) or math.isinf(f):
             return None
         return round(f, 4)
-    if pd.isna(v):
-        return None
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
     if hasattr(v, "isoformat"):
         return v.isoformat()
-    return str(v)
+    text = str(v)
+    if len(text) > max_len:
+        return text[:max_len] + "…"
+    return text
 
-df = load_dataframe(DATA_PATH, ext)
+if df is None:
+    if _TELISIK_LOAD_ERROR:
+        raise ValueError(_TELISIK_LOAD_ERROR)
+    df = load_telisik_df(DATA_PATH)
+
 row_count = int(len(df))
 column_count = int(len(df.columns))
-duplicate_rows_count = int(df.duplicated().sum()) if row_count > 0 else 0
+if row_count > 0:
+    try:
+        duplicate_rows_count = int(df.duplicated().sum())
+    except TypeError:
+        duplicate_rows_count = int(df.astype(str).duplicated().sum())
+else:
+    duplicate_rows_count = 0
 
 columns_profile = []
 outlier_row_mask = pd.Series(False, index=df.index)
 missing_columns_count = 0
+non_id_numeric_indices = []
+seen_col_names = {{}}
+display_col_names = []
 
-for col in df.columns:
-    series = df[col]
+for col_idx, raw_col in enumerate(df.columns):
+    base_name = str(raw_col)
+    if base_name in seen_col_names:
+        seen_col_names[base_name] += 1
+        col_label = f"{{base_name}} ({{seen_col_names[base_name]}})"
+    else:
+        seen_col_names[base_name] = 0
+        col_label = base_name
+    display_col_names.append(col_label)
+
+    series = df.iloc[:, col_idx]
     missing_count = int(series.isna().sum())
     if missing_count > 0:
         missing_columns_count += 1
     missing_pct = round((missing_count / row_count) * 100, 2) if row_count > 0 else 0.0
-    unique_count = int(series.nunique(dropna=True))
+    try:
+        unique_count = int(series.nunique(dropna=True))
+    except TypeError:
+        unique_count = int(series.dropna().astype(str).nunique())
 
     stats = {{}}
     outlier_count = 0
-    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+    is_num = pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
+    if is_num:
         non_null = series.dropna()
+        is_id = is_identifier_column(base_name, series, row_count)
         if len(non_null) > 0:
-            if not is_identifier_column(str(col), series, row_count):
+            if not is_id:
+                non_id_numeric_indices.append((col_idx, col_label))
                 q1 = float(non_null.quantile(0.25))
                 q3 = float(non_null.quantile(0.75))
                 iqr = q3 - q1
@@ -112,39 +128,52 @@ for col in df.columns:
             }}
     else:
         top_counts = series.dropna().astype(str).value_counts().head(5)
-        stats = {{"top_values": {{str(k): int(v) for k, v in top_counts.items()}}}}
+        stats = {{
+            "top_values": {{
+                clean_val(str(k), max_len=MAX_TOP_KEY_LEN): int(v)
+                for k, v in top_counts.items()
+            }}
+        }}
 
-    columns_profile.append({{
-        "name": str(col),
-        "dtype": str(series.dtype),
-        "missing_count": missing_count,
-        "missing_pct": missing_pct,
-        "unique_count": unique_count,
-        "stats": stats,
-        "outlier_count": outlier_count,
-    }})
+    if col_idx < MAX_PROFILED_COLUMNS:
+        columns_profile.append({{
+            "name": col_label,
+            "dtype": str(series.dtype),
+            "missing_count": missing_count,
+            "missing_pct": missing_pct,
+            "unique_count": unique_count,
+            "stats": stats,
+            "outlier_count": outlier_count,
+        }})
 
 strong_correlations = []
-numeric_df = df.select_dtypes(include=[np.number])
-if numeric_df.shape[1] >= 2 and row_count >= 3:
-    corr_matrix = numeric_df.corr(numeric_only=True)
-    cols = list(corr_matrix.columns)
-    for i in range(len(cols)):
-        for j in range(i + 1, len(cols)):
+if len(non_id_numeric_indices) >= 2 and row_count >= 3:
+    corr_cols = [label for _, label in non_id_numeric_indices[:50]]
+    corr_df = pd.DataFrame({{
+        label: pd.to_numeric(df.iloc[:, idx], errors="coerce")
+        for idx, label in non_id_numeric_indices[:50]
+    }})
+    corr_matrix = corr_df.corr(numeric_only=True)
+    for i in range(len(corr_cols)):
+        for j in range(i + 1, len(corr_cols)):
             r_val = corr_matrix.iloc[i, j]
             if pd.notna(r_val) and abs(float(r_val)) >= 0.7:
                 strong_correlations.append({{
-                    "col_a": str(cols[i]),
-                    "col_b": str(cols[j]),
+                    "col_a": corr_cols[i],
+                    "col_b": corr_cols[j],
                     "r": round(float(r_val), 4),
                 }})
     strong_correlations.sort(key=lambda item: abs(item["r"]), reverse=True)
     strong_correlations = strong_correlations[:20]
 
-sample_rows = [
-    {{str(k): clean_val(v) for k, v in row.items()}}
-    for row in df.head(5).to_dict(orient="records")
-]
+sample_slice = df.iloc[:5, :MAX_SAMPLE_COLUMNS]
+sample_col_labels = display_col_names[:MAX_SAMPLE_COLUMNS]
+sample_rows = []
+for row_idx in range(len(sample_slice)):
+    row_dict = {{}}
+    for c_idx, label in enumerate(sample_col_labels):
+        row_dict[label] = clean_val(sample_slice.iloc[row_idx, c_idx])
+    sample_rows.append(row_dict)
 
 result = {{
     "row_count": row_count,
@@ -176,12 +205,12 @@ class ProfileResult:
 
 
 def validate_dataset_upload(filename: str, file_size: int) -> None:
-    """Validasi ekstensi (CSV/Excel) dan batas ukuran unggah sesuai Dokumen Desain (20 MB)."""
+    """Validasi ekstensi (CSV/XLSX) dan batas ukuran unggah sesuai Dokumen Desain (20 MB)."""
     settings = get_settings()
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise ValueError(
-            f"Format file '{ext or 'tanpa ekstensi'}' tidak didukung. Gunakan file CSV atau Excel (.csv, .xlsx, .xls)."
+            f"Format file '{ext or 'tanpa ekstensi'}' tidak didukung. Gunakan file CSV atau Excel (.csv, .xlsx)."
         )
     if file_size <= 0:
         raise ValueError("File dataset kosong.")
@@ -211,7 +240,11 @@ async def profile_dataset_in_sandbox(
 
     async with sandbox:
         await sandbox.start(dataset_filename=filename, dataset_bytes=dataset_bytes)
-        exec_result = await sandbox.run_code(PROFILER_SCRIPT, timeout_seconds=timeout_seconds)
+        exec_result = await sandbox.run_code(
+            PROFILER_SCRIPT,
+            timeout_seconds=timeout_seconds,
+            max_output_chars=PROFILER_MAX_OUTPUT_CHARS,
+        )
 
     if not exec_result.success:
         raise RuntimeError(

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, Download, FileCode2, FileText, Loader2, X } from "lucide-react";
 
 import { createExport, downloadExportFile } from "@/lib/api";
@@ -10,6 +10,7 @@ interface ExportModalProps {
   sessionId: string;
   sessionTitle: string;
   defaultIncludeMentor: boolean;
+  onAuthError?: (err: unknown) => boolean;
   onClose: () => void;
 }
 
@@ -17,6 +18,7 @@ export function ExportModal({
   sessionId,
   sessionTitle,
   defaultIncludeMentor,
+  onAuthError,
   onClose,
 }: ExportModalProps) {
   const [format, setFormat] = useState<ExportFormat>("ipynb");
@@ -25,6 +27,14 @@ export function ExportModal({
   const [includeMentor, setIncludeMentor] = useState(defaultIncludeMentor);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !exporting) onClose();
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [exporting, onClose]);
 
   const handleExport = async () => {
     setError(null);
@@ -37,7 +47,7 @@ export function ExportModal({
         include_mentor: includeMentor,
       });
 
-      if (!record.download_url) {
+      if (!record.download_url && !record.direct_download_url) {
         throw new Error("URL unduhan export tidak tersedia.");
       }
 
@@ -46,9 +56,16 @@ export function ExportModal({
         .replace(/[^a-z0-9]+/g, "_")
         .replace(/^_|_$/g, "");
       const fallbackName = `telisik_${safeBase || "analisis"}.${format}`;
-      await downloadExportFile(record.download_url, fallbackName);
+      await downloadExportFile(
+        record.download_url || "",
+        fallbackName,
+        record.direct_download_url
+      );
       onClose();
     } catch (err) {
+      if (onAuthError && onAuthError(err)) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Gagal mengekspor hasil analisis.");
     } finally {
       setExporting(false);
@@ -57,6 +74,9 @@ export function ExportModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="export-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
       onClick={() => !exporting && onClose()}
     >
@@ -65,7 +85,9 @@ export function ExportModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-lg font-bold text-slate-950">Export hasil analisis</h2>
+          <h2 id="export-modal-title" className="text-lg font-bold text-slate-950">
+            Export hasil analisis
+          </h2>
           <button
             type="button"
             disabled={exporting}

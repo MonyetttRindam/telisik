@@ -57,7 +57,15 @@ export interface ColumnProfile {
   missing_count: number;
   missing_pct: number;
   unique_count: number;
-  stats: Record<string, number | string | null>;
+  stats: {
+    min?: number | string | null;
+    max?: number | string | null;
+    mean?: number | string | null;
+    median?: number | string | null;
+    std?: number | string | null;
+    top_values?: Record<string, number>;
+    [key: string]: unknown;
+  };
   outlier_count: number;
 }
 
@@ -143,6 +151,7 @@ export interface ExportRecord {
   format: ExportFormat;
   file_path: string;
   download_url: string | null;
+  direct_download_url?: string | null;
   created_at: string;
 }
 

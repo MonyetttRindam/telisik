@@ -30,7 +30,8 @@ class AgentState(TypedDict, total=False):
     chat_history: list[dict[str, str]]
 
     # Planner output
-    route_mode: Literal["chat", "analyze"]
+    route_mode: Literal["chat", "analyze", "out_of_scope"]
+    refusal_reason: str | None
     plan: list[StepPlan]
 
     # Coder + Sandbox loop state

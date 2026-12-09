@@ -15,7 +15,7 @@ Aplikasi web multi-agent AI untuk **Exploratory Data Analysis (EDA)** otomatis b
 ## Fitur Utama (UC-01 s/d UC-11)
 
 - **Autentikasi & Isolasi Akun:** Register/Login dengan password hash **Argon2** (`pwdlib`) dan **JWT Bearer** (`PyJWT`) tersimpan di tabel `users` PostgreSQL.
-- **Dashboard Manajemen Sesi:** Drag-and-drop upload CSV/Excel (`.csv`, `.xlsx`, `.xls` hingga **20 MB**), pencarian sesi, rename, hapus sesi (ikut membersihkan file di storage), pratinjau grafik terakhir, dan panduan penggunaan.
+- **Dashboard Manajemen Sesi:** Drag-and-drop upload CSV/Excel (`.csv`, `.xlsx` hingga **20 MB**), pencarian sesi, rename, hapus sesi dengan dialog konfirmasi (ikut membersihkan file di storage), pratinjau grafik terakhir, dan panduan penggunaan.
 - **Presigned Direct Upload (hingga 20 MB di Vercel):** Browser meminta *signed upload URL* (`POST /api/sessions/{id}/datasets/upload-url`), mengunggah file langsung ke **Supabase Storage** (melewati batas 4,5 MB Vercel Function), lalu memicu profiling (`POST /api/sessions/{id}/datasets/complete`).
 - **Auto-Profiling Dataset (`profile_json` JSONB):** Otomatis menghitung missing value, outlier (metode IQR dengan pengecualian cerdas untuk kolom ID/nomor WA), duplikat, korelasi kuat (`|r| >= 0.7`), statistik tiap kolom, dan pratinjau 5 baris data.
 - **Orkestrasi Multi-Agent LangGraph + Live SSE:**
@@ -50,7 +50,7 @@ Aplikasi web multi-agent AI untuk **Exploratory Data Analysis (EDA)** otomatis b
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -e ".[local,dev]"
+pip install -c constraints.txt -e ".[local,dev]"
 copy .env.example .env
 # Isi DATABASE_URL, JWT_SECRET_KEY, GEMINI_API_KEY (+ E2B_API_KEY atau SANDBOX_PROVIDER=local)
 alembic upgrade head
@@ -60,9 +60,15 @@ uvicorn app.main:app --reload --port 8000
 ### 2. Frontend (`http://localhost:3000`)
 ```powershell
 cd frontend
-npm install
+npm ci
 copy .env.local.example .env.local
 npm run dev
+```
+
+### 3. Reproducible Full-Stack (1 Perintah via Docker Compose)
+```powershell
+# Jalankan PostgreSQL 16 + Backend (Python 3.12) + Frontend (Next.js)
+docker compose up --build
 ```
 
 ---
@@ -71,7 +77,7 @@ npm run dev
 
 1. **Project 1 — Backend (`telisik-api`)**:
    - **Root Directory:** `backend` (auto-detect FastAPI via `backend/app/main.py`, `backend/vercel.json`, `backend/.python-version`).
-   - **Environment Variables:** `APP_ENV=production`, `DATABASE_URL`, `DB_USE_PGBOUNCER=true`, `JWT_SECRET_KEY`, `STORAGE_PROVIDER=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET=telisik-files`, `LLM_PROVIDER=gemini`, `LLM_MODEL=gemini-3.5-flash-lite`, `GEMINI_API_KEY`, `SANDBOX_PROVIDER=e2b`, `E2B_API_KEY`, `CORS_ORIGINS=https://telisik-beryl.vercel.app,http://localhost:3000`.
+   - **Environment Variables:** `APP_ENV=production`, `DATABASE_URL`, `DB_USE_PGBOUNCER=true`, `JWT_SECRET_KEY` (wajib acak ≥32 karakter), `STORAGE_PROVIDER=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET=telisik-files`, `LLM_PROVIDER=gemini`, `LLM_MODEL=gemini-3.5-flash-lite`, `GEMINI_API_KEY`, `SANDBOX_PROVIDER=e2b`, `E2B_API_KEY`, `CORS_ORIGINS=https://telisik-beryl.vercel.app,http://localhost:3000`, `FRONTEND_URL=https://telisik-beryl.vercel.app`.
 2. **Project 2 — Frontend (`telisik`)**:
    - **Root Directory:** `frontend` (auto-detect Next.js).
    - **Environment Variables:** `NEXT_PUBLIC_API_URL=https://telisik-api.vercel.app`.
@@ -81,13 +87,14 @@ npm run dev
 ## Pengujian & Kualitas Kode
 
 ```powershell
-# Backend (15 automated tests + Ruff lint)
+# Backend (automated & regression tests + Ruff lint)
 cd backend
 .\.venv\Scripts\ruff.exe check app tests alembic
 .\.venv\Scripts\pytest.exe -v
 
-# Frontend (TypeScript strict + production build)
+# Frontend (TypeScript strict + ESLint + production build)
 cd frontend
 npm run typecheck
+npm run lint
 npm run build
 ```

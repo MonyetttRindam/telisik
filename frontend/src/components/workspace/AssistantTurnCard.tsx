@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpenCheck,
@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  ImageOff,
   Loader2,
   Maximize2,
   Terminal,
@@ -210,16 +211,16 @@ function cleanInlineLatex(text: string): string {
 
 function renderInlineMarkdown(text: string) {
   const cleaned = cleanInlineLatex(text);
-  const parts = cleaned.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const parts = cleaned.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g);
   return parts.map((part, i) => {
-    if (part.startsWith("**") && part.endsWith("**")) {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
         <strong key={i} className="font-semibold text-slate-950">
           {part.slice(2, -2)}
         </strong>
       );
     }
-    if (part.startsWith("`") && part.endsWith("`")) {
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
       return (
         <code
           key={i}
@@ -229,49 +230,193 @@ function renderInlineMarkdown(text: string) {
         </code>
       );
     }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return (
+        <em key={i} className="italic">
+          {part.slice(1, -1)}
+        </em>
+      );
+    }
     return <span key={i}>{part}</span>;
   });
 }
 
+function isTableRow(line: string): boolean {
+  const s = line.trim();
+  return s.startsWith("|") && s.endsWith("|") && s.split("|").length >= 3;
+}
+
+function isTableSeparator(line: string): boolean {
+  const cells = line
+    .trim()
+    .replace(/^\||\|$/g, "")
+    .split("|")
+    .map((c) => c.trim());
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function parseTableCells(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\||\|$/g, "")
+    .split("|")
+    .map((c) => c.trim());
+}
+
 function MarkdownBlock({ text }: { text: string }) {
   const lines = text.split("\n");
-  return (
-    <div className="space-y-1.5 text-sm leading-relaxed text-slate-800">
-      {lines.map((rawLine, idx) => {
-        const line = rawLine.trim();
-        if (!line) return <div key={idx} className="h-1" />;
-        if (line.startsWith("### ")) {
-          return (
-            <h4 key={idx} className="pt-1 text-sm font-bold text-slate-950">
-              {renderInlineMarkdown(line.slice(4))}
-            </h4>
-          );
-        }
-        if (line.startsWith("## ")) {
-          return (
-            <h3 key={idx} className="pt-1 text-base font-bold text-slate-950">
-              {renderInlineMarkdown(line.slice(3))}
-            </h3>
-          );
-        }
-        if (line.startsWith("- ") || line.startsWith("* ")) {
-          return (
-            <div key={idx} className="flex gap-2 pl-1">
-              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400" />
-              <p className="flex-1">{renderInlineMarkdown(line.slice(2))}</p>
-            </div>
-          );
-        }
-        return <p key={idx}>{renderInlineMarkdown(line)}</p>;
-      })}
-    </div>
-  );
+  const blocks: ReactNode[] = [];
+  let idx = 0;
+
+  while (idx < lines.length) {
+    const rawLine = lines[idx];
+    const line = rawLine.trim();
+
+    if (!line) {
+      blocks.push(<div key={`sp-${idx}`} className="h-1" />);
+      idx += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (line.startsWith("```")) {
+      const codeLines: string[] = [];
+      const startIdx = idx;
+      idx += 1;
+      while (idx < lines.length && !lines[idx].trim().startsWith("```")) {
+        codeLines.push(lines[idx]);
+        idx += 1;
+      }
+      if (idx < lines.length) idx += 1;
+      blocks.push(
+        <pre
+          key={`code-${startIdx}`}
+          className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-100"
+        >
+          <code>{codeLines.join("\n")}</code>
+        </pre>
+      );
+      continue;
+    }
+
+    // Markdown table
+    if (isTableRow(line) && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])) {
+      const startIdx = idx;
+      const headers = parseTableCells(line);
+      const rows: string[][] = [];
+      idx += 2;
+      while (idx < lines.length && isTableRow(lines[idx])) {
+        rows.push(parseTableCells(lines[idx]));
+        idx += 1;
+      }
+      blocks.push(
+        <div key={`tbl-${startIdx}`} className="my-2 overflow-x-auto rounded-lg border border-slate-200">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead className="bg-slate-50 text-slate-700">
+              <tr>
+                {headers.map((cell, ci) => (
+                  <th key={ci} className="border-b border-slate-200 px-3 py-2 font-semibold">
+                    {renderInlineMarkdown(cell)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map((row, ri) => (
+                <tr key={ri} className="hover:bg-slate-50/70">
+                  {headers.map((_, ci) => (
+                    <td key={ci} className="px-3 py-2 text-slate-700">
+                      {renderInlineMarkdown(row[ci] ?? "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    if (line.startsWith("#### ")) {
+      blocks.push(
+        <h5 key={`h4-${idx}`} className="pt-1 text-xs font-bold text-slate-900">
+          {renderInlineMarkdown(line.slice(5))}
+        </h5>
+      );
+    } else if (line.startsWith("### ")) {
+      blocks.push(
+        <h4 key={`h3-${idx}`} className="pt-1 text-sm font-bold text-slate-950">
+          {renderInlineMarkdown(line.slice(4))}
+        </h4>
+      );
+    } else if (line.startsWith("## ")) {
+      blocks.push(
+        <h3 key={`h2-${idx}`} className="pt-1 text-base font-bold text-slate-950">
+          {renderInlineMarkdown(line.slice(3))}
+        </h3>
+      );
+    } else if (line.startsWith("# ")) {
+      blocks.push(
+        <h3 key={`h1-${idx}`} className="pt-1 text-base font-bold text-slate-950">
+          {renderInlineMarkdown(line.slice(2))}
+        </h3>
+      );
+    } else if (line.startsWith("> ")) {
+      blocks.push(
+        <blockquote
+          key={`bq-${idx}`}
+          className="border-l-2 border-slate-300 pl-3 text-slate-600 italic"
+        >
+          {renderInlineMarkdown(line.slice(2))}
+        </blockquote>
+      );
+    } else if (line.startsWith("- ") || line.startsWith("* ")) {
+      blocks.push(
+        <div key={`ul-${idx}`} className="flex gap-2 pl-1">
+          <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400" />
+          <p className="flex-1">{renderInlineMarkdown(line.slice(2))}</p>
+        </div>
+      );
+    } else if (/^\d+[.)]\s+/.test(line)) {
+      const m = line.match(/^(\d+[.)])\s+(.*)$/);
+      blocks.push(
+        <div key={`ol-${idx}`} className="flex gap-2 pl-1">
+          <span className="shrink-0 font-semibold text-slate-600">{m?.[1]}</span>
+          <p className="flex-1">{renderInlineMarkdown(m?.[2] ?? line)}</p>
+        </div>
+      );
+    } else {
+      blocks.push(<p key={`p-${idx}`}>{renderInlineMarkdown(line)}</p>);
+    }
+
+    idx += 1;
+  }
+
+  return <div className="space-y-1.5 text-sm leading-relaxed text-slate-800">{blocks}</div>;
 }
 
 export function AssistantTurnCard({ turn }: { turn: AssistantTurnView }) {
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [brokenCharts, setBrokenCharts] = useState<Record<string, boolean>>({});
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lightboxUrl) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxUrl(null);
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [lightboxUrl]);
 
   const toggleStep = (id: string) => {
     setExpandedSteps((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -281,7 +426,8 @@ export function AssistantTurnCard({ turn }: { turn: AssistantTurnView }) {
     try {
       await navigator.clipboard.writeText(code);
       setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 1600);
     } catch {
       // Abaikan jika clipboard diblokir browser
     }
@@ -411,21 +557,40 @@ export function AssistantTurnCard({ turn }: { turn: AssistantTurnView }) {
 
                 {resolvedChart && (
                   <div className="group relative mt-3 overflow-hidden rounded-xl border border-slate-200 bg-white p-2">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={resolvedChart}
-                      alt={`Grafik langkah ${step.step_order}`}
-                      onClick={() => setLightboxUrl(resolvedChart)}
-                      className="mx-auto max-h-96 w-auto cursor-zoom-in rounded-lg object-contain"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setLightboxUrl(resolvedChart)}
-                      className="absolute top-3 right-3 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1 text-[11px] font-medium text-slate-700 opacity-0 shadow-xs transition group-hover:opacity-100 hover:bg-white"
-                    >
-                      <Maximize2 className="h-3 w-3" />
-                      Perbesar
-                    </button>
+                    {brokenCharts[step.id] ? (
+                      <div className="flex flex-col items-center justify-center gap-1.5 py-8 text-xs text-slate-500">
+                        <ImageOff className="h-5 w-5 text-slate-400" />
+                        <span>Pratinjau grafik kedaluwarsa atau gagal dimuat.</span>
+                        <button
+                          type="button"
+                          onClick={() => window.location.reload()}
+                          className="font-semibold text-slate-800 underline underline-offset-2"
+                        >
+                          Muat ulang halaman
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={resolvedChart}
+                          alt={`Grafik langkah ${step.step_order}`}
+                          onClick={() => setLightboxUrl(resolvedChart)}
+                          onError={() =>
+                            setBrokenCharts((prev) => ({ ...prev, [step.id]: true }))
+                          }
+                          className="mx-auto max-h-96 w-auto cursor-zoom-in rounded-lg object-contain"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setLightboxUrl(resolvedChart)}
+                          className="absolute top-3 right-3 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1 text-[11px] font-medium text-slate-700 opacity-0 shadow-xs transition group-hover:opacity-100 hover:bg-white"
+                        >
+                          <Maximize2 className="h-3 w-3" />
+                          Perbesar
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -506,11 +671,15 @@ export function AssistantTurnCard({ turn }: { turn: AssistantTurnView }) {
       {/* Lightbox grafik */}
       {lightboxUrl && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pratinjau grafik ukuran penuh"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-6"
           onClick={() => setLightboxUrl(null)}
         >
           <button
             type="button"
+            aria-label="Tutup pratinjau grafik"
             onClick={() => setLightboxUrl(null)}
             className="absolute top-5 right-5 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
           >

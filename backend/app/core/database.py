@@ -21,7 +21,7 @@ def build_engine() -> AsyncEngine:
     connect_args: dict = {}
     engine_kwargs: dict = {
         "echo": settings.app_env == "development",
-        "pool_pre_ping": True,
+        "pool_pre_ping": not settings.db_use_pgbouncer,
     }
 
     # Supabase Transaction Pooler (PgBouncer port 6543) tidak mendukung prepared statements
@@ -49,6 +49,10 @@ AsyncSessionLocal = async_sessionmaker(
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async with AsyncSessionLocal() as session:
         yield session
+
+
+async def dispose_engine() -> None:
+    await engine.dispose()
 
 
 async def check_database_connection() -> tuple[bool, str | None]:

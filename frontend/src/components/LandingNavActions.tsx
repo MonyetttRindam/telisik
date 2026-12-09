@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowRight, LogOut } from "lucide-react";
 
-import { clearStoredToken, fetchCurrentUser, getStoredToken } from "@/lib/api";
+import { AuthError, clearStoredToken, fetchCurrentUser, getStoredToken } from "@/lib/api";
 
 export function LandingNavActions() {
   const [loggedInName, setLoggedInName] = useState<string | null>(null);
@@ -18,9 +18,11 @@ export function LandingNavActions() {
       .then((user) => {
         if (!cancelled) setLoggedInName(user.name);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
-          clearStoredToken();
+          if (err instanceof AuthError) {
+            clearStoredToken();
+          }
           setLoggedInName(null);
         }
       });

@@ -6,11 +6,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
 from app.api.deps import get_current_user, get_storage
 from app.core.database import get_db
 from app.core.storage import StorageService
+from app.models.agent_step import AgentStep
+from app.models.dataset import Dataset
 from app.models.message import Message
 from app.models.session import AnalysisSession
 from app.models.user import User
@@ -28,26 +30,21 @@ router = APIRouter(prefix="/sessions", tags=["sessions"])
 logger = logging.getLogger(__name__)
 
 
-async def _build_session_summary(
-    session: AnalysisSession, storage: StorageService
+def _extract_latest_chart_path(session: AnalysisSession) -> str | None:
+    for msg in reversed(session.messages):
+        for step in reversed(msg.agent_steps):
+            if step.chart_path:
+                return step.chart_path
+    return None
+
+
+def _build_session_summary_sync(
+    session: AnalysisSession,
+    preview_chart_url: str | None = None,
 ) -> SessionSummaryOut:
     latest_dataset = (
         max(session.datasets, key=lambda d: d.uploaded_at) if session.datasets else None
     )
-
-    latest_chart_path: str | None = None
-    for msg in reversed(session.messages):
-        for step in reversed(msg.agent_steps):
-            if step.chart_path:
-                latest_chart_path = step.chart_path
-                break
-        if latest_chart_path:
-            break
-
-    preview_chart_url = (
-        await storage.get_download_url(latest_chart_path) if latest_chart_path else None
-    )
-
     return SessionSummaryOut(
         id=session.id,
         title=session.title,
@@ -66,16 +63,37 @@ async def list_sessions(
     db: Annotated[AsyncSession, Depends(get_db)],
     storage: Annotated[StorageService, Depends(get_storage)],
     q: Annotated[str | None, Query(max_length=100)] = None,
+    include_previews: Annotated[bool, Query()] = True,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[SessionSummaryOut]:
+    load_options: list = [
+        selectinload(AnalysisSession.datasets).options(defer(Dataset.profile_json)),
+    ]
+    if include_previews:
+        load_options.append(
+            selectinload(AnalysisSession.messages)
+            .load_only(Message.id, Message.session_id, Message.created_at)
+            .selectinload(Message.agent_steps)
+            .load_only(
+                AgentStep.id,
+                AgentStep.message_id,
+                AgentStep.step_order,
+                AgentStep.attempt,
+                AgentStep.created_at,
+                AgentStep.chart_path,
+            )
+        )
+
     stmt = (
         select(AnalysisSession)
         .where(AnalysisSession.user_id == current_user.id)
-        .options(
-            selectinload(AnalysisSession.datasets),
-            selectinload(AnalysisSession.messages).selectinload(Message.agent_steps),
-        )
+        .options(*load_options)
         .order_by(AnalysisSession.updated_at.desc())
     )
+    if not (q and q.strip()):
+        stmt = stmt.offset(offset).limit(limit)
+
     res = await db.execute(stmt)
     sessions = list(res.scalars().all())
 
@@ -86,9 +104,30 @@ async def list_sessions(
             for s in sessions
             if needle in s.title.lower()
             or any(needle in ds.filename.lower() for ds in s.datasets)
-        ]
+        ][offset : offset + limit]
 
-    return [await _build_session_summary(s, storage) for s in sessions]
+    if not include_previews:
+        return [_build_session_summary_sync(s, preview_chart_url=None) for s in sessions]
+
+    chart_paths_by_session: dict[UUID, str] = {}
+    for s in sessions:
+        latest_chart = _extract_latest_chart_path(s)
+        if latest_chart:
+            chart_paths_by_session[s.id] = latest_chart
+
+    signed_map = await storage.get_download_urls_batch(list(chart_paths_by_session.values()))
+    return [
+        _build_session_summary_sync(
+            s,
+            preview_chart_url=(
+                signed_map.get(chart_paths_by_session[s.id].lstrip("/"))
+                or signed_map.get(chart_paths_by_session[s.id])
+                if s.id in chart_paths_by_session
+                else None
+            ),
+        )
+        for s in sessions
+    ]
 
 
 @router.post("", response_model=SessionSummaryOut, status_code=status.HTTP_201_CREATED)
@@ -144,12 +183,22 @@ async def get_session_detail(
             detail="Sesi analisis tidak ditemukan.",
         )
 
+    all_chart_paths = [
+        step.chart_path
+        for msg in session.messages
+        for step in msg.agent_steps
+        if step.chart_path
+    ]
+    signed_map = await storage.get_download_urls_batch(all_chart_paths)
+
     messages_out: list[MessageOut] = []
     for msg in session.messages:
         steps_out: list[AgentStepOut] = []
         for step in msg.agent_steps:
             chart_url = (
-                await storage.get_download_url(step.chart_path) if step.chart_path else None
+                signed_map.get(step.chart_path.lstrip("/")) or signed_map.get(step.chart_path)
+                if step.chart_path
+                else None
             )
             steps_out.append(
                 AgentStepOut(
@@ -205,8 +254,18 @@ async def update_session(
             AnalysisSession.user_id == current_user.id,
         )
         .options(
-            selectinload(AnalysisSession.datasets),
-            selectinload(AnalysisSession.messages).selectinload(Message.agent_steps),
+            selectinload(AnalysisSession.datasets).options(defer(Dataset.profile_json)),
+            selectinload(AnalysisSession.messages)
+            .load_only(Message.id, Message.session_id, Message.created_at)
+            .selectinload(Message.agent_steps)
+            .load_only(
+                AgentStep.id,
+                AgentStep.message_id,
+                AgentStep.step_order,
+                AgentStep.attempt,
+                AgentStep.created_at,
+                AgentStep.chart_path,
+            ),
         )
     )
     res = await db.execute(stmt)
@@ -225,7 +284,14 @@ async def update_session(
 
     await db.commit()
     await db.refresh(session)
-    return await _build_session_summary(session, storage)
+
+    latest_chart = _extract_latest_chart_path(session)
+    preview_url: str | None = None
+    if latest_chart:
+        signed_map = await storage.get_download_urls_batch([latest_chart])
+        preview_url = signed_map.get(latest_chart.lstrip("/")) or signed_map.get(latest_chart)
+
+    return _build_session_summary_sync(session, preview_chart_url=preview_url)
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -242,9 +308,12 @@ async def delete_session(
             AnalysisSession.user_id == current_user.id,
         )
         .options(
-            selectinload(AnalysisSession.datasets),
+            selectinload(AnalysisSession.datasets).options(defer(Dataset.profile_json)),
             selectinload(AnalysisSession.exports),
-            selectinload(AnalysisSession.messages).selectinload(Message.agent_steps),
+            selectinload(AnalysisSession.messages)
+            .load_only(Message.id, Message.session_id)
+            .selectinload(Message.agent_steps)
+            .load_only(AgentStep.id, AgentStep.message_id, AgentStep.chart_path),
         )
     )
     res = await db.execute(stmt)
@@ -266,11 +335,8 @@ async def delete_session(
     await db.delete(session)
     await db.commit()
 
-    # Best-effort hapus file fisik dari object storage / lokal
-    for path in paths_to_delete:
-        try:
-            await storage.delete(path)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Gagal menghapus file storage '%s': %s", path, exc)
+    # Best-effort bulk hapus file fisik dari object storage / lokal
+    if paths_to_delete:
+        await storage.delete_many(paths_to_delete)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)

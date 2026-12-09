@@ -33,11 +33,9 @@ import {
   resolveAssetUrl,
   updateSession,
   uploadDataset,
+  validateDatasetFile,
 } from "@/lib/api";
 import type { SessionSummary, User } from "@/types/api";
-
-const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
-const ALLOWED_EXT = [".csv", ".xlsx", ".xls"];
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -56,6 +54,8 @@ export default function DashboardPage() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
   const [showGuide, setShowGuide] = useState(false);
+  const [pendingDeleteSession, setPendingDeleteSession] = useState<SessionSummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const handleAuthRedirect = useCallback(
     (err: unknown) => {
@@ -68,32 +68,46 @@ export default function DashboardPage() {
     [router]
   );
 
-  const loadData = useCallback(
-    async (query?: string) => {
-      try {
-        const [me, list] = await Promise.all([
-          user ? Promise.resolve(user) : fetchCurrentUser(),
-          listSessions(query),
-        ]);
-        setUser(me);
-        setSessions(list);
-      } catch (err) {
-        if (!handleAuthRedirect(err)) {
-          setError(err instanceof Error ? err.message : "Gagal memuat sesi analisis.");
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [handleAuthRedirect, user]
-  );
-
+  // Muat profil user sekali saat halaman dibuka (menghindari double-fetch sessions)
   useEffect(() => {
+    let cancelled = false;
+    fetchCurrentUser()
+      .then((me) => {
+        if (!cancelled) setUser(me);
+      })
+      .catch((err) => {
+        if (!cancelled && !handleAuthRedirect(err)) {
+          setError(err instanceof Error ? err.message : "Gagal memuat profil akun.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [handleAuthRedirect]);
+
+  // Muat daftar sesi dengan debounce & AbortController agar tidak ada race condition pencarian
+  useEffect(() => {
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      void loadData(searchQuery);
+      listSessions(searchQuery, { signal: controller.signal })
+        .then((list) => {
+          setSessions(list);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if ((err as Error)?.name === "AbortError") return;
+          setLoading(false);
+          if (!handleAuthRedirect(err)) {
+            setError(err instanceof Error ? err.message : "Gagal memuat sesi analisis.");
+          }
+        });
     }, searchQuery ? 220 : 0);
-    return () => clearTimeout(timer);
-  }, [searchQuery, loadData]);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery, handleAuthRedirect]);
 
   useEffect(() => {
     const closeMenus = () => setOpenMenuId(null);
@@ -101,19 +115,22 @@ export default function DashboardPage() {
     return () => window.removeEventListener("click", closeMenus);
   }, []);
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowGuide(false);
+        if (!deleting) setPendingDeleteSession(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [deleting]);
+
   const handleFileSelected = async (file: File) => {
     setError(null);
-    const lower = file.name.toLowerCase();
-    if (!ALLOWED_EXT.some((ext) => lower.endsWith(ext))) {
-      setError("Format file tidak didukung. Gunakan file CSV atau Excel (.csv, .xlsx, .xls).");
-      return;
-    }
-    if (file.size <= 0) {
-      setError("File dataset kosong.");
-      return;
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setError("Ukuran file melebihi batas maksimal 20 MB.");
+    const validationErr = validateDatasetFile(file);
+    if (validationErr) {
+      setError(validationErr);
       return;
     }
 
@@ -121,8 +138,9 @@ export default function DashboardPage() {
     setUploadStatus("Membuat sesi baru...");
     let createdSessionId: string | null = null;
     try {
-      const baseTitle = file.name.replace(/\.(csv|xlsx|xls)$/i, "").replace(/[_-]+/g, " ").trim();
-      const session = await createSession(`Analisis ${baseTitle || "Dataset"}`);
+      const baseTitle = file.name.replace(/\.(csv|xlsx)$/i, "").replace(/[_-]+/g, " ").trim();
+      const rawTitle = `Analisis ${baseTitle || "Dataset"}`;
+      const session = await createSession(rawTitle.slice(0, 150));
       createdSessionId = session.id;
 
       setUploadStatus("Mengunggah dataset ke cloud storage & membuat profil otomatis...");
@@ -155,7 +173,7 @@ export default function DashboardPage() {
   };
 
   const handleRenameSubmit = async (sessionId: string) => {
-    const trimmed = renameText.trim();
+    const trimmed = renameText.trim().slice(0, 150);
     if (!trimmed) return;
     try {
       const updated = await updateSession(sessionId, { title: trimmed });
@@ -168,15 +186,20 @@ export default function DashboardPage() {
     }
   };
 
-  const handleDelete = async (sessionId: string) => {
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteSession || deleting) return;
+    setDeleting(true);
     try {
-      await deleteSession(sessionId);
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      await deleteSession(pendingDeleteSession.id);
+      setSessions((prev) => prev.filter((s) => s.id !== pendingDeleteSession.id));
+      setPendingDeleteSession(null);
       setOpenMenuId(null);
     } catch (err) {
       if (!handleAuthRedirect(err)) {
         setError(err instanceof Error ? err.message : "Gagal menghapus sesi.");
       }
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -243,16 +266,26 @@ export default function DashboardPage() {
         <div className="mx-auto max-w-6xl">
           {/* Header bar */}
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h1 className="text-2xl font-bold tracking-tight text-slate-950">Sesi analisis</h1>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 md:hidden"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                Keluar
-              </button>
+              <div className="flex items-center gap-2 md:hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowGuide(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600"
+                >
+                  <BookOpen className="h-3.5 w-3.5" />
+                  Panduan
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Keluar
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
@@ -317,7 +350,7 @@ export default function DashboardPage() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".csv,.xlsx,.xls"
+              accept=".csv,.xlsx"
               className="hidden"
               onChange={(e) => {
                 const chosen = e.target.files?.[0];
@@ -342,10 +375,10 @@ export default function DashboardPage() {
                   <UploadCloud className="h-5 w-5" />
                 </span>
                 <p className="mt-3 text-base font-semibold text-slate-900">
-                  Seret file CSV atau Excel ke sini
+                  Seret file CSV atau Excel (.xlsx) ke sini
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  atau pilih dari komputer · maksimal 20 MB
+                  atau pilih dari komputer · format .csv / .xlsx · maksimal 20 MB
                 </p>
                 <button
                   type="button"
@@ -406,6 +439,7 @@ export default function DashboardPage() {
                             >
                               <input
                                 autoFocus
+                                maxLength={150}
                                 value={renameText}
                                 onChange={(e) => setRenameText(e.target.value)}
                                 onKeyDown={(e) => {
@@ -460,7 +494,10 @@ export default function DashboardPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => void handleDelete(session.id)}
+                                  onClick={() => {
+                                    setPendingDeleteSession(session);
+                                    setOpenMenuId(null);
+                                  }}
                                   className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-rose-600 hover:bg-rose-50"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
@@ -520,9 +557,55 @@ export default function DashboardPage() {
         </div>
       </main>
 
+      {/* Modal Konfirmasi Hapus Sesi */}
+      {pendingDeleteSession && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-session-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          onClick={() => !deleting && setPendingDeleteSession(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="delete-session-title" className="text-base font-bold text-slate-950">
+              Hapus sesi analisis?
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600">
+              Sesi <strong className="text-slate-900">{pendingDeleteSession.title}</strong> beserta
+              dataset, riwayat percakapan, grafik, dan file export-nya akan dihapus permanen.
+            </p>
+            <div className="mt-6 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setPendingDeleteSession(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {deleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Hapus permanen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal Panduan Penggunaan */}
       {showGuide && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="guide-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
           onClick={() => setShowGuide(false)}
         >
@@ -531,9 +614,12 @@ export default function DashboardPage() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-slate-900">Panduan singkat Telisik</h2>
+              <h2 id="guide-modal-title" className="text-lg font-bold text-slate-900">
+                Panduan singkat Telisik
+              </h2>
               <button
                 type="button"
+                aria-label="Tutup panduan"
                 onClick={() => setShowGuide(false)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
               >
@@ -542,7 +628,7 @@ export default function DashboardPage() {
             </div>
             <ol className="mt-4 space-y-3 text-sm text-slate-600">
               <li>
-                <strong className="text-slate-900">1. Unggah CSV atau Excel (maks 20 MB):</strong>{" "}
+                <strong className="text-slate-900">1. Unggah CSV atau Excel (.xlsx, maks 20 MB):</strong>{" "}
                 Telisik langsung memprofilkan missing value, outlier IQR, duplikat, dan korelasi di
                 sandbox.
               </li>

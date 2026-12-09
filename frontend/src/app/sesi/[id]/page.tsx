@@ -10,6 +10,7 @@ import {
   Download,
   FileSpreadsheet,
   Loader2,
+  Menu,
   Pencil,
   Plus,
   Send,
@@ -35,6 +36,7 @@ import {
   listSessions,
   updateSession,
   uploadDataset,
+  validateDatasetFile,
 } from "@/lib/api";
 import { streamSessionMessage } from "@/lib/sse";
 import type { ModelOption, SessionDetail, SessionSummary } from "@/types/api";
@@ -51,6 +53,7 @@ export default function WorkspacePage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const savingTitleRef = useRef(false);
 
   const [session, setSession] = useState<SessionDetail | null>(null);
   const [recentSessions, setRecentSessions] = useState<SessionSummary[]>([]);
@@ -67,6 +70,7 @@ export default function WorkspacePage() {
   const [titleDraft, setTitleDraft] = useState("");
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showMobileDrawer, setShowMobileDrawer] = useState(false);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
 
@@ -81,45 +85,71 @@ export default function WorkspacePage() {
     [router]
   );
 
-  const loadWorkspace = useCallback(async () => {
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+
     setLoading(true);
     setError(null);
-    try {
-      const [detail, allSessions, catalog] = await Promise.all([
-        getSessionDetail(sessionId),
-        listSessions(),
-        fetchModels().catch(() => null),
-      ]);
-      setSession(detail);
-      setTitleDraft(detail.title);
-      setMentorMode(detail.mentor_mode);
-      setRecentSessions(allSessions);
-      if (catalog) {
-        setModels(catalog.models);
-        setSelectedModelKey((prev) => prev || `${catalog.default_provider}::${catalog.default_model}`);
-      }
+    setShowMobileDrawer(false);
 
-      const mapped: ChatEntry[] = detail.messages.map((msg) =>
-        msg.role === "user"
-          ? { kind: "user", id: msg.id, content: msg.content }
-          : { kind: "assistant", turn: messageToAssistantTurn(msg) }
-      );
-      setEntries(mapped);
-    } catch (err) {
-      if (!handleAuthRedirect(err)) {
-        setError(err instanceof Error ? err.message : "Gagal memuat workspace analisis.");
-      }
-    } finally {
-      setLoading(false);
-    }
+    Promise.all([
+      getSessionDetail(sessionId, controller.signal),
+      listSessions(undefined, { includePreviews: false, signal: controller.signal }),
+      fetchModels().catch(() => null),
+    ])
+      .then(([detail, allSessions, catalog]) => {
+        if (cancelled) return;
+        setSession(detail);
+        setTitleDraft(detail.title);
+        setMentorMode(detail.mentor_mode);
+        setRecentSessions(allSessions);
+        if (catalog) {
+          setModels(catalog.models);
+          setSelectedModelKey((prev) => {
+            if (prev) return prev;
+            const defaultKey = `${catalog.default_provider}::${catalog.default_model}`;
+            const defaultOpt = catalog.models.find(
+              (m) => `${m.provider}::${m.model}` === defaultKey && m.available
+            );
+            if (defaultOpt) return defaultKey;
+            const firstAvail = catalog.models.find((m) => m.available);
+            return firstAvail ? `${firstAvail.provider}::${firstAvail.model}` : defaultKey;
+          });
+        }
+
+        const mapped: ChatEntry[] = detail.messages.map((msg) =>
+          msg.role === "user"
+            ? { kind: "user", id: msg.id, content: msg.content }
+            : { kind: "assistant", turn: messageToAssistantTurn(msg) }
+        );
+        setEntries(mapped);
+      })
+      .catch((err) => {
+        if (cancelled || (err as Error)?.name === "AbortError") return;
+        if (!handleAuthRedirect(err)) {
+          setError(err instanceof Error ? err.message : "Gagal memuat workspace analisis.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      abortRef.current?.abort();
+    };
   }, [sessionId, handleAuthRedirect]);
 
   useEffect(() => {
-    void loadWorkspace();
-    return () => {
-      abortRef.current?.abort();
+    if (!showMobileDrawer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowMobileDrawer(false);
     };
-  }, [loadWorkspace]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showMobileDrawer]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -156,12 +186,14 @@ export default function WorkspacePage() {
   };
 
   const handleSaveTitle = async () => {
-    const trimmed = titleDraft.trim();
+    if (savingTitleRef.current) return;
+    const trimmed = titleDraft.trim().slice(0, 150);
     setEditingTitle(false);
     if (!session || !trimmed || trimmed === session.title) {
       setTitleDraft(session?.title ?? "");
       return;
     }
+    savingTitleRef.current = true;
     try {
       await updateSession(sessionId, { title: trimmed });
       setSession((prev) => (prev ? { ...prev, title: trimmed } : prev));
@@ -172,15 +204,25 @@ export default function WorkspacePage() {
       if (!handleAuthRedirect(err)) {
         setTitleDraft(session.title);
       }
+    } finally {
+      savingTitleRef.current = false;
     }
   };
 
   const handleUploadInWorkspace = async (file: File) => {
+    if (isStreaming || uploadingDataset) return;
     setError(null);
+    const validationErr = validateDatasetFile(file);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+
     setUploadingDataset(true);
     try {
       const ds = await uploadDataset(sessionId, file);
       setSession((prev) => (prev ? { ...prev, datasets: [ds, ...prev.datasets] } : prev));
+      setShowMobileDrawer(false);
     } catch (err) {
       if (!handleAuthRedirect(err)) {
         setError(err instanceof Error ? err.message : "Gagal mengunggah dataset.");
@@ -193,6 +235,7 @@ export default function WorkspacePage() {
   const handleCreateNewSession = async () => {
     try {
       const created = await createSession("Sesi Analisis Baru", mentorMode);
+      setShowMobileDrawer(false);
       router.push(`/sesi/${created.id}`);
     } catch (err) {
       if (!handleAuthRedirect(err)) {
@@ -215,8 +258,12 @@ export default function WorkspacePage() {
   const handleSendQuestion = async (overrideText?: string) => {
     const content = (overrideText ?? question).trim();
     if (!content || isStreaming) return;
+    if (content.length > 4000) {
+      setError("Pertanyaan terlalu panjang (maksimal 4.000 karakter).");
+      return;
+    }
     if (!activeDataset) {
-      setError("Unggah file CSV atau Excel terlebih dahulu sebelum mengajukan pertanyaan.");
+      setError("Unggah file CSV atau Excel (.csv, .xlsx) terlebih dahulu sebelum mengajukan pertanyaan.");
       return;
     }
 
@@ -226,6 +273,7 @@ export default function WorkspacePage() {
 
     const tempUserId = `user-${Date.now()}`;
     const tempAssistantId = `assistant-${Date.now()}`;
+    let receivedAck = false;
 
     setEntries((prev) => [
       ...prev,
@@ -254,7 +302,7 @@ export default function WorkspacePage() {
       : [undefined, undefined];
 
     try {
-      await streamSessionMessage({
+      const streamRes = await streamSessionMessage({
         sessionId,
         content,
         mentorMode,
@@ -264,6 +312,7 @@ export default function WorkspacePage() {
         onEvent: (evt) => {
           switch (evt.event) {
             case "session_ack":
+              receivedAck = true;
               updateLastAssistantTurn((t) => ({ ...t, id: evt.data.message_id }));
               break;
             case "planner_done":
@@ -317,7 +366,22 @@ export default function WorkspacePage() {
           }
         },
       });
+
+      // Jika koneksi stream putus diam-diam sebelum event "done", hentikan spinner dengan bersih
+      if (!streamRes.receivedDone) {
+        updateLastAssistantTurn((t) => ({
+          ...t,
+          activeCoder: null,
+          isStreaming: false,
+          errorMessage:
+            t.errorMessage ||
+            (t.insight ? null : "Koneksi ke server terputus sebelum analisis selesai. Coba muat ulang."),
+        }));
+      }
     } catch (err) {
+      if (handleAuthRedirect(err)) {
+        return;
+      }
       if ((err as Error)?.name === "AbortError") {
         updateLastAssistantTurn((t) => ({
           ...t,
@@ -325,6 +389,17 @@ export default function WorkspacePage() {
           isStreaming: false,
           errorMessage: "Proses analisis dihentikan oleh pengguna.",
         }));
+      } else if (!receivedAck) {
+        // Request gagal sebelum pesan masuk server: kembalikan pertanyaan user & hapus bubble kosong
+        setEntries((prev) =>
+          prev.filter(
+            (e) =>
+              !(e.kind === "user" && e.id === tempUserId) &&
+              !(e.kind === "assistant" && e.turn.id === tempAssistantId)
+          )
+        );
+        setQuestion(content);
+        setError(err instanceof Error ? err.message : "Gagal memulai analisis.");
       } else {
         updateLastAssistantTurn((t) => ({
           ...t,
@@ -339,11 +414,190 @@ export default function WorkspacePage() {
     }
   };
 
+  const sidebarContent = (
+    <>
+      {/* 1. Info Dataset */}
+      <div className="rounded-xl border border-slate-200 p-3.5">
+        <div className="flex items-center justify-between">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            Dataset
+          </p>
+          <button
+            type="button"
+            disabled={uploadingDataset || isStreaming}
+            onClick={() => fileInputRef.current?.click()}
+            className="text-[11px] font-medium text-slate-600 underline underline-offset-2 hover:text-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {activeDataset ? "Ganti" : "Unggah"}
+          </button>
+        </div>
+
+        {uploadingDataset ? (
+          <div className="mt-2.5 flex items-center gap-2 text-xs text-slate-600">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>Memprofilkan dataset...</span>
+          </div>
+        ) : activeDataset ? (
+          <div className="mt-2">
+            <p className="truncate font-mono text-xs font-semibold text-slate-900">
+              {activeDataset.filename}
+            </p>
+            <p className="mt-0.5 text-xs text-slate-500">
+              {formatNumberId(activeDataset.row_count)} baris ·{" "}
+              {formatNumberId(activeDataset.column_count)} kolom
+            </p>
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={isStreaming}
+            onClick={() => fileInputRef.current?.click()}
+            className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 py-3 text-xs font-medium text-slate-600 hover:border-slate-500 hover:text-slate-900 disabled:opacity-40"
+          >
+            <UploadCloud className="h-4 w-4" />
+            Pilih CSV / Excel (.xlsx)
+          </button>
+        )}
+      </div>
+
+      {/* 2. Profil Otomatis */}
+      <div className="rounded-xl border border-slate-200 p-3.5">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+          Profil otomatis
+        </p>
+        {profileSummary ? (
+          <>
+            <dl className="mt-2.5 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">Missing value</dt>
+                <dd className="font-semibold text-slate-900">
+                  {profileSummary.missing_columns_count} kolom
+                </dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">Outlier</dt>
+                <dd className="font-semibold text-slate-900">
+                  {formatNumberId(profileSummary.outlier_rows_count)} baris
+                </dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">Duplikat</dt>
+                <dd className="font-semibold text-slate-900">
+                  {formatNumberId(profileSummary.duplicate_rows_count)}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">Korelasi kuat</dt>
+                <dd className="font-semibold text-slate-900">
+                  {profileSummary.strong_correlations_count} pasang
+                </dd>
+              </div>
+            </dl>
+            <button
+              type="button"
+              onClick={() => {
+                setShowMobileDrawer(false);
+                setShowProfileModal(true);
+              }}
+              className="mt-3 text-xs font-semibold text-slate-900 underline underline-offset-2 hover:text-slate-600"
+            >
+              Lihat profil lengkap
+            </button>
+          </>
+        ) : (
+          <p className="mt-2 text-xs text-slate-400">
+            Profil otomatis muncul setelah dataset diunggah.
+          </p>
+        )}
+      </div>
+
+      {/* Pemilih model AI untuk layar kecil (<640px) */}
+      {models.length > 0 && (
+        <div className="rounded-xl border border-slate-200 p-3.5 sm:hidden">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            Model AI
+          </p>
+          <select
+            aria-label="Pilih model AI (mobile)"
+            value={selectedModelKey}
+            disabled={isStreaming}
+            onChange={(e) => setSelectedModelKey(e.target.value)}
+            className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-800 outline-none focus:border-slate-900 disabled:opacity-50"
+          >
+            {models.map((m) => (
+              <option
+                key={`${m.provider}::${m.model}`}
+                value={`${m.provider}::${m.model}`}
+                disabled={!m.available}
+              >
+                {m.label} {m.available ? `(${m.tag})` : "(API key belum diatur)"}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {/* 3. Riwayat Sesi */}
+      <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-slate-200 p-3.5">
+        <div className="flex items-center justify-between">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            Riwayat sesi
+          </p>
+          <button
+            type="button"
+            onClick={handleCreateNewSession}
+            title="Buat sesi baru"
+            className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div className="mt-2 space-y-1 overflow-y-auto">
+          {recentSessions.map((item) => (
+            <Link
+              key={item.id}
+              href={`/sesi/${item.id}`}
+              onClick={() => setShowMobileDrawer(false)}
+              className={`block truncate rounded-lg px-2.5 py-1.5 text-xs transition ${
+                item.id === sessionId
+                  ? "bg-slate-100 font-semibold text-slate-950"
+                  : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+              }`}
+            >
+              {item.title}
+            </Link>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+
   return (
     <div className="flex h-screen flex-col bg-slate-50 text-slate-900">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".csv,.xlsx"
+        className="hidden"
+        onChange={(e) => {
+          const chosen = e.target.files?.[0];
+          if (chosen) void handleUploadInWorkspace(chosen);
+          e.target.value = "";
+        }}
+      />
+
       {/* Header Workspace sesuai Wireframe 4 */}
-      <header className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 py-3">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-3 sm:px-5">
         <div className="flex min-w-0 items-center gap-2 text-sm">
+          <button
+            type="button"
+            aria-label="Buka panel dataset & riwayat sesi"
+            onClick={() => setShowMobileDrawer(true)}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 lg:hidden"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
+
           <Link
             href="/dashboard"
             className="flex shrink-0 items-center gap-2 font-semibold text-slate-900 hover:opacity-80"
@@ -351,24 +605,28 @@ export default function WorkspacePage() {
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-slate-900 text-white">
               <Sparkles className="h-3.5 w-3.5" />
             </span>
-            <span>Telisik</span>
+            <span className="hidden sm:inline">Telisik</span>
           </Link>
-          <span className="text-slate-300">/</span>
+          <span className="hidden text-slate-300 sm:inline">/</span>
 
           {editingTitle ? (
             <input
               autoFocus
+              maxLength={150}
               value={titleDraft}
               onChange={(e) => setTitleDraft(e.target.value)}
               onBlur={() => void handleSaveTitle()}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void handleSaveTitle();
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSaveTitle();
+                }
                 if (e.key === "Escape") {
                   setTitleDraft(session?.title ?? "");
                   setEditingTitle(false);
                 }
               }}
-              className="rounded border border-slate-400 px-2 py-0.5 text-sm font-medium text-slate-900 outline-none"
+              className="w-40 rounded border border-slate-400 px-2 py-0.5 text-sm font-medium text-slate-900 outline-none sm:w-64"
             />
           ) : (
             <button
@@ -385,7 +643,7 @@ export default function WorkspacePage() {
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2">
           {models.length > 0 && (
             <div className="relative hidden items-center sm:flex">
               <Cpu className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
@@ -411,153 +669,52 @@ export default function WorkspacePage() {
 
           <button
             type="button"
+            disabled={loading || !session}
             onClick={() => setShowExportModal(true)}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 sm:px-3.5"
           >
             <Download className="h-3.5 w-3.5" />
-            Export hasil
+            <span className="hidden sm:inline">Export hasil</span>
+            <span className="sm:hidden">Export</span>
           </button>
         </div>
       </header>
 
       {/* Body: Sidebar kiri + Area Chat */}
       <div className="flex min-h-0 flex-1">
-        {/* Sidebar kiri (Wireframe 4 items #1, #2, & Riwayat sesi) */}
+        {/* Sidebar kiri desktop */}
         <aside className="hidden w-72 shrink-0 flex-col gap-4 overflow-y-auto border-r border-slate-200 bg-white p-4 lg:flex">
-          {/* 1. Info Dataset */}
-          <div className="rounded-xl border border-slate-200 p-3.5">
-            <div className="flex items-center justify-between">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                Dataset
-              </p>
-              <button
-                type="button"
-                disabled={uploadingDataset}
-                onClick={() => fileInputRef.current?.click()}
-                className="text-[11px] font-medium text-slate-600 underline underline-offset-2 hover:text-slate-950"
-              >
-                {activeDataset ? "Ganti" : "Unggah"}
-              </button>
-            </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".csv,.xlsx,.xls"
-              className="hidden"
-              onChange={(e) => {
-                const chosen = e.target.files?.[0];
-                if (chosen) void handleUploadInWorkspace(chosen);
-                e.target.value = "";
-              }}
-            />
+          {sidebarContent}
+        </aside>
 
-            {uploadingDataset ? (
-              <div className="mt-2.5 flex items-center gap-2 text-xs text-slate-600">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>Memprofilkan dataset...</span>
-              </div>
-            ) : activeDataset ? (
-              <div className="mt-2">
-                <p className="truncate font-mono text-xs font-semibold text-slate-900">
-                  {activeDataset.filename}
-                </p>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  {formatNumberId(activeDataset.row_count)} baris ·{" "}
-                  {formatNumberId(activeDataset.column_count)} kolom
-                </p>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 py-3 text-xs font-medium text-slate-600 hover:border-slate-500 hover:text-slate-900"
-              >
-                <UploadCloud className="h-4 w-4" />
-                Pilih CSV / Excel
-              </button>
-            )}
-          </div>
-
-          {/* 2. Profil Otomatis */}
-          <div className="rounded-xl border border-slate-200 p-3.5">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Profil otomatis
-            </p>
-            {profileSummary ? (
-              <>
-                <dl className="mt-2.5 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between">
-                    <dt className="text-slate-600">Missing value</dt>
-                    <dd className="font-semibold text-slate-900">
-                      {profileSummary.missing_columns_count} kolom
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <dt className="text-slate-600">Outlier</dt>
-                    <dd className="font-semibold text-slate-900">
-                      {formatNumberId(profileSummary.outlier_rows_count)} baris
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <dt className="text-slate-600">Duplikat</dt>
-                    <dd className="font-semibold text-slate-900">
-                      {formatNumberId(profileSummary.duplicate_rows_count)}
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <dt className="text-slate-600">Korelasi kuat</dt>
-                    <dd className="font-semibold text-slate-900">
-                      {profileSummary.strong_correlations_count} pasang
-                    </dd>
-                  </div>
-                </dl>
+        {/* Drawer mobile/tablet (<1024px) */}
+        {showMobileDrawer && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Panel dataset dan riwayat sesi"
+            className="fixed inset-0 z-40 flex bg-slate-900/50 backdrop-blur-xs lg:hidden"
+            onClick={() => setShowMobileDrawer(false)}
+          >
+            <aside
+              className="flex h-full w-80 max-w-[85vw] flex-col gap-4 overflow-y-auto bg-white p-4 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <span className="text-sm font-bold text-slate-900">Panel Workspace</span>
                 <button
                   type="button"
-                  onClick={() => setShowProfileModal(true)}
-                  className="mt-3 text-xs font-semibold text-slate-900 underline underline-offset-2 hover:text-slate-600"
+                  aria-label="Tutup panel"
+                  onClick={() => setShowMobileDrawer(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                 >
-                  Lihat profil lengkap
+                  <X className="h-5 w-5" />
                 </button>
-              </>
-            ) : (
-              <p className="mt-2 text-xs text-slate-400">
-                Profil otomatis muncul setelah dataset diunggah.
-              </p>
-            )}
+              </div>
+              {sidebarContent}
+            </aside>
           </div>
-
-          {/* 3. Riwayat Sesi */}
-          <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-slate-200 p-3.5">
-            <div className="flex items-center justify-between">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                Riwayat sesi
-              </p>
-              <button
-                type="button"
-                onClick={handleCreateNewSession}
-                title="Buat sesi baru"
-                className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="mt-2 space-y-1 overflow-y-auto">
-              {recentSessions.map((item) => (
-                <Link
-                  key={item.id}
-                  href={`/sesi/${item.id}`}
-                  className={`block truncate rounded-lg px-2.5 py-1.5 text-xs transition ${
-                    item.id === sessionId
-                      ? "bg-slate-100 font-semibold text-slate-950"
-                      : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-                  }`}
-                >
-                  {item.title}
-                </Link>
-              ))}
-            </div>
-          </div>
-        </aside>
+        )}
 
         {/* Area Utama: Thread Analisis + Input Bar */}
         <section className="flex min-w-0 flex-1 flex-col">
@@ -594,7 +751,7 @@ export default function WorkspacePage() {
                   <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-slate-500">
                     {activeDataset
                       ? "Ajukan pertanyaan dalam Bahasa Indonesia di bawah. Agent Planner, Coder, dan Reviewer akan menampilkan kode, grafik, dan insight secara live."
-                      : "Pilih file CSV atau Excel (maks 20 MB) agar Telisik bisa membuat profil data otomatis."}
+                      : "Pilih file CSV atau Excel (.xlsx, maks 20 MB) agar Telisik bisa membuat profil data otomatis."}
                   </p>
 
                   {!activeDataset ? (
@@ -605,7 +762,7 @@ export default function WorkspacePage() {
                       className="mt-5 inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800"
                     >
                       <UploadCloud className="h-4 w-4" />
-                      Unggah CSV / Excel
+                      Unggah CSV / Excel (.xlsx)
                     </button>
                   ) : (
                     <div className="mt-6 flex flex-wrap justify-center gap-2">
@@ -652,6 +809,7 @@ export default function WorkspacePage() {
               <div className="flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 focus-within:border-slate-900 focus-within:bg-white">
                 <textarea
                   rows={1}
+                  maxLength={4000}
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                   onKeyDown={(e) => {
@@ -733,6 +891,7 @@ export default function WorkspacePage() {
           sessionId={sessionId}
           sessionTitle={session.title}
           defaultIncludeMentor={mentorMode}
+          onAuthError={handleAuthRedirect}
           onClose={() => setShowExportModal(false)}
         />
       )}

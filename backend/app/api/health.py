@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Query
+import logging
+
+from fastapi import APIRouter, Query, Response, status
 from pydantic import BaseModel
 
 from app.agents.llm import list_catalog_models
@@ -7,6 +9,7 @@ from app.core.database import check_database_connection
 from app.schemas.common import HealthResponse
 
 router = APIRouter(tags=["health"])
+logger = logging.getLogger(__name__)
 
 
 class ModelOptionOut(BaseModel):
@@ -35,6 +38,7 @@ async def get_available_models() -> ModelsCatalogResponse:
 
 @router.get("/health", response_model=HealthResponse)
 async def health_check(
+    response: Response,
     check_db: bool = Query(
         default=False,
         description="Set true untuk ikut memverifikasi koneksi PostgreSQL",
@@ -45,7 +49,15 @@ async def health_check(
     db_error: str | None = None
 
     if check_db:
-        db_ok, db_error = await check_database_connection()
+        db_ok, raw_db_error = await check_database_connection()
+        if db_ok is False:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            logger.error("Health check DB gagal: %s", raw_db_error)
+            db_error = (
+                "Database connection unavailable."
+                if settings.app_env == "production"
+                else raw_db_error
+            )
 
     return HealthResponse(
         status="ok" if db_ok is not False else "degraded",

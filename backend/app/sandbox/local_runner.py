@@ -6,9 +6,15 @@ import tempfile
 import time
 from pathlib import Path
 
-from app.sandbox.base import ExecutionResult, SandboxRunner, build_sandbox_preamble
+from app.core.storage import sanitize_storage_filename
+from app.sandbox.base import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+    ExecutionResult,
+    SandboxRunner,
+    build_sandbox_preamble,
+)
 
-MAX_OUTPUT_CHARS = 20_000
+MAX_OUTPUT_CHARS = DEFAULT_MAX_OUTPUT_CHARS
 SAFE_ENV_KEYS = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE")
 
 
@@ -36,7 +42,7 @@ class LocalSubprocessRunner(SandboxRunner):
         await self.close()
         self._temp_dir = tempfile.TemporaryDirectory(prefix="telisik_sandbox_")
         self._workdir = Path(self._temp_dir.name)
-        safe_name = Path(dataset_filename).name or "dataset.csv"
+        safe_name = sanitize_storage_filename(dataset_filename, fallback="dataset.csv")
         self._dataset_path = self._workdir / safe_name
         self._dataset_path.write_bytes(dataset_bytes)
         self._step_counter = 0
@@ -54,7 +60,12 @@ class LocalSubprocessRunner(SandboxRunner):
             env["TELISIK_DATA_PATH"] = str(self._dataset_path)
         return env
 
-    async def run_code(self, code: str, timeout_seconds: int = 30) -> ExecutionResult:
+    async def run_code(
+        self,
+        code: str,
+        timeout_seconds: int = 30,
+        max_output_chars: int = MAX_OUTPUT_CHARS,
+    ) -> ExecutionResult:
         if self._workdir is None or self._dataset_path is None:
             raise RuntimeError("Sandbox belum diinisialisasi. Panggil start() terlebih dahulu.")
 
@@ -92,16 +103,28 @@ class LocalSubprocessRunner(SandboxRunner):
             )
 
         elapsed_ms = int((time.perf_counter() - start_ts) * 1000)
-        stdout = _truncate(completed.stdout.decode("utf-8", errors="replace").strip())
-        stderr = _truncate(completed.stderr.decode("utf-8", errors="replace").strip())
+        stdout = _truncate(
+            completed.stdout.decode("utf-8", errors="replace").strip(),
+            limit=max_output_chars,
+        )
+        stderr = _truncate(
+            completed.stderr.decode("utf-8", errors="replace").strip(),
+            limit=max_output_chars,
+        )
 
         charts: list[tuple[str, bytes]] = []
-        for png in sorted(self._workdir.glob("*.png")):
-            if not png.is_file():
-                continue
-            prev_mtime = before_pngs.get(png.name)
-            if prev_mtime is None or png.stat().st_mtime_ns != prev_mtime:
-                charts.append((png.name, png.read_bytes()))
+        if completed.returncode == 0:
+            for png in sorted(self._workdir.glob("*.png")):
+                if not png.is_file():
+                    continue
+                prev_mtime = before_pngs.get(png.name)
+                if prev_mtime is None or png.stat().st_mtime_ns != prev_mtime:
+                    charts.append((png.name, png.read_bytes()))
+        else:
+            # Bersihkan PNG parsial dari attempt yang gagal agar tidak terbawa ke retry berikutnya
+            for png in self._workdir.glob("*.png"):
+                if png.is_file() and png.name not in before_pngs:
+                    png.unlink(missing_ok=True)
 
         return ExecutionResult(
             success=completed.returncode == 0,

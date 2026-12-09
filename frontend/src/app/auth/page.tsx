@@ -5,7 +5,13 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import { AlertCircle, Loader2, Sparkles } from "lucide-react";
 
-import { getStoredToken, loginUser, registerUser } from "@/lib/api";
+import {
+  clearStoredToken,
+  getStoredToken,
+  isStoredTokenFresh,
+  loginUser,
+  registerUser,
+} from "@/lib/api";
 
 type AuthTab = "masuk" | "daftar";
 
@@ -30,8 +36,10 @@ function AuthFormContent() {
   }, [searchParams]);
 
   useEffect(() => {
-    if (getStoredToken()) {
+    if (isStoredTokenFresh()) {
       router.replace("/dashboard");
+    } else if (getStoredToken()) {
+      clearStoredToken();
     }
   }, [router]);
 
@@ -158,6 +166,7 @@ function AuthFormContent() {
                   id="name"
                   type="text"
                   required
+                  maxLength={100}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Contoh: Abil Khoiri"
@@ -177,6 +186,7 @@ function AuthFormContent() {
                 id="email"
                 type="email"
                 required
+                maxLength={255}
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -196,6 +206,7 @@ function AuthFormContent() {
                 id="password"
                 type="password"
                 required
+                maxLength={128}
                 autoComplete={tab === "masuk" ? "current-password" : "new-password"}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

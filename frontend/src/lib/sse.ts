@@ -1,4 +1,4 @@
-import { getApiBaseUrl, getStoredToken } from "@/lib/api";
+import { AuthError, clearStoredToken, getApiBaseUrl, getStoredToken } from "@/lib/api";
 import type { SSEEvent } from "@/types/api";
 
 export interface StreamMessageOptions {
@@ -9,6 +9,10 @@ export interface StreamMessageOptions {
   llmModel?: string;
   onEvent: (event: SSEEvent) => void;
   signal?: AbortSignal;
+}
+
+export interface StreamMessageResult {
+  receivedDone: boolean;
 }
 
 /**
@@ -23,7 +27,7 @@ export async function streamSessionMessage({
   llmModel,
   onEvent,
   signal,
-}: StreamMessageOptions): Promise<void> {
+}: StreamMessageOptions): Promise<StreamMessageResult> {
   const token = getStoredToken();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -46,36 +50,66 @@ export async function streamSessionMessage({
     signal,
   });
 
-  if (!response.ok || !response.body) {
-    throw new Error(`Gagal membuka stream analisis (${response.status})`);
+  if (!response.ok) {
+    let detail = `Gagal membuka stream analisis (${response.status})`;
+    try {
+      const errBody = await response.json();
+      if (typeof errBody?.detail === "string") {
+        detail = errBody.detail;
+      } else if (Array.isArray(errBody?.detail) && errBody.detail[0]?.msg) {
+        detail = String(errBody.detail[0].msg);
+      }
+    } catch {
+      // Gunakan fallback message jika body bukan JSON
+    }
+
+    if (response.status === 401) {
+      clearStoredToken();
+      throw new AuthError(detail);
+    }
+    throw new Error(detail);
+  }
+
+  if (!response.body) {
+    throw new Error("Server tidak mengembalikan stream analisis.");
   }
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let receivedDone = false;
+
+  const dispatchFrame = (rawFrame: string) => {
+    const parsed = parseSseFrame(rawFrame);
+    if (parsed) {
+      if (parsed.event === "done") {
+        receivedDone = true;
+      }
+      onEvent(parsed);
+    }
+  };
 
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split("\n\n");
+    const frames = buffer.split(/\r?\n\r?\n/);
     buffer = frames.pop() ?? "";
 
     for (const frame of frames) {
-      const parsed = parseSseFrame(frame);
-      if (parsed) {
-        onEvent(parsed);
-      }
+      dispatchFrame(frame);
     }
   }
 
+  buffer += decoder.decode();
   if (buffer.trim()) {
-    const parsed = parseSseFrame(buffer);
-    if (parsed) {
-      onEvent(parsed);
+    for (const frame of buffer.split(/\r?\n\r?\n/)) {
+      dispatchFrame(frame);
     }
   }
+
+  return { receivedDone };
 }
 
 function parseSseFrame(rawFrame: string): SSEEvent | null {
@@ -84,6 +118,9 @@ function parseSseFrame(rawFrame: string): SSEEvent | null {
 
   for (const line of rawFrame.split("\n")) {
     const trimmed = line.replace(/\r$/, "");
+    if (!trimmed || trimmed.startsWith(":")) {
+      continue;
+    }
     if (trimmed.startsWith("event:")) {
       eventName = trimmed.slice(6).trim();
     } else if (trimmed.startsWith("data:")) {

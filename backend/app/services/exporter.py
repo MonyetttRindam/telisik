@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import json
@@ -5,7 +6,6 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 import nbformat
@@ -33,8 +33,10 @@ from app.models.dataset import Dataset
 from app.models.enums import AgentName, MessageRole, StepStatus
 from app.models.message import Message
 from app.models.session import AnalysisSession
+from app.sandbox.base import build_loader_helper_code
 
 ChartLoader = Callable[[str], Awaitable[bytes | None]]
+_INLINE_MD_TOKEN_RE = re.compile(r"(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)")
 
 
 @dataclass(slots=True)
@@ -139,7 +141,7 @@ async def generate_ipynb_bytes(
                 "language": "python",
                 "name": "python3",
             },
-            "language_info": {"name": "python", "version": "3.11"},
+            "language_info": {"name": "python", "version": "3.12"},
         }
     )
 
@@ -165,22 +167,20 @@ async def generate_ipynb_bytes(
             )
     nb.cells.append(new_markdown_cell("\n".join(header_lines)))
 
-    # Cell setup reproducible untuk Jupyter / Google Colab
+    # Cell setup reproducible untuk Jupyter / Google Colab (identik dengan preamble sandbox)
     if options.include_code:
         filename = dataset.filename if dataset else "dataset.csv"
-        ext = Path(filename).suffix.lower()
-        read_stmt = (
-            "df = pd.read_excel(DATA_PATH)" if ext in (".xlsx", ".xls") else "df = pd.read_csv(DATA_PATH)"
-        )
+        loader_code = build_loader_helper_code()
         setup_code = (
             "import os\n"
             "import pandas as pd\n"
             "import numpy as np\n"
             "import matplotlib.pyplot as plt\n"
             "import seaborn as sns\n\n"
-            f'DATA_PATH = os.environ.get("TELISIK_DATA_PATH", "{filename}")\n'
-            'os.environ["TELISIK_DATA_PATH"] = DATA_PATH\n'
-            f"{read_stmt}\n"
+            f"DATA_PATH = os.environ.get('TELISIK_DATA_PATH', {filename!r})\n"
+            "os.environ['TELISIK_DATA_PATH'] = DATA_PATH\n\n"
+            f"{loader_code}\n"
+            "df = load_telisik_df(DATA_PATH)\n"
             'print(f"Dataset dimuat: {df.shape[0]} baris x {df.shape[1]} kolom")\n'
             "df.head()"
         )
@@ -270,11 +270,47 @@ def _clean_inline_latex(text: str) -> str:
 
 
 def _md_to_rl_html(text: str) -> str:
-    """Escape XML dan ubah **bold** & `code` menjadi markup aman ReportLab."""
-    escaped = xml_escape(_clean_inline_latex(text))
-    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", escaped)
-    escaped = re.sub(r"`([^`]+)`", r'<font face="Courier">\1</font>', escaped)
-    return escaped
+    """Tokenisasi **bold**, *italic*, dan `code` satu-pass menjadi markup XML aman ReportLab."""
+    cleaned = _clean_inline_latex(text)
+    parts: list[str] = []
+    last_end = 0
+    for match in _INLINE_MD_TOKEN_RE.finditer(cleaned):
+        if match.start() > last_end:
+            parts.append(xml_escape(cleaned[last_end : match.start()]))
+        token = match.group(0)
+        if token.startswith("`") and token.endswith("`"):
+            parts.append(f'<font face="Courier">{xml_escape(token[1:-1])}</font>')
+        elif token.startswith("**") and token.endswith("**"):
+            parts.append(f"<b>{xml_escape(token[2:-2])}</b>")
+        elif token.startswith("*") and token.endswith("*"):
+            parts.append(f"<i>{xml_escape(token[1:-1])}</i>")
+        else:
+            parts.append(xml_escape(token))
+        last_end = match.end()
+    if last_end < len(cleaned):
+        parts.append(xml_escape(cleaned[last_end:]))
+    return "".join(parts)
+
+
+def _safe_paragraph(markup: str, style: ParagraphStyle, fallback_plain: str | None = None) -> Paragraph:
+    try:
+        return Paragraph(markup, style)
+    except Exception:  # noqa: BLE001
+        return Paragraph(xml_escape(fallback_plain or markup), style)
+
+
+def _is_md_table_row(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2
+
+
+def _is_md_table_separator(line: str) -> bool:
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c) is not None for c in cells)
+
+
+def _parse_md_table_cells(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
 def _draw_page_footer(canvas, doc) -> None:
@@ -286,15 +322,14 @@ def _draw_page_footer(canvas, doc) -> None:
     canvas.restoreState()
 
 
-async def generate_pdf_bytes(
+def _build_pdf_document_sync(
     *,
-    session: AnalysisSession,
+    session_title: str,
     dataset: Dataset | None,
-    messages: list[Message],
-    load_chart: ChartLoader,
+    turns: list[TurnBundle],
+    chart_bytes_map: dict[str, bytes],
     options: ExportOptions,
 ) -> bytes:
-    """Bangun laporan PDF rapi (A4) memakai ReportLab (native Python, cross-platform)."""
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -303,7 +338,7 @@ async def generate_pdf_bytes(
         rightMargin=2 * cm,
         topMargin=2 * cm,
         bottomMargin=2.2 * cm,
-        title=session.title,
+        title=session_title,
         author="Telisik AI Data Analyst",
     )
 
@@ -342,6 +377,21 @@ async def generate_pdf_bytes(
         textColor=colors.HexColor("#1e293b"),
         spaceAfter=5,
     )
+    meta_label_style = ParagraphStyle(
+        "TelisikMetaLabel",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=8.5,
+        leading=11,
+        textColor=colors.HexColor("#1e293b"),
+    )
+    meta_val_style = ParagraphStyle(
+        "TelisikMetaVal",
+        parent=styles["Normal"],
+        fontSize=8.5,
+        leading=11,
+        textColor=colors.HexColor("#1e293b"),
+    )
     badge_ok_style = ParagraphStyle(
         "TelisikBadgeOk",
         parent=styles["Normal"],
@@ -370,27 +420,35 @@ async def generate_pdf_bytes(
 
     story: list = []
     exported_at = datetime.now(UTC).strftime("%d %b %Y · %H:%M UTC")
-    story.append(Paragraph(xml_escape(session.title), title_style))
+    story.append(_safe_paragraph(xml_escape(session_title), title_style, session_title))
     story.append(
         Paragraph(f"Laporan Analisis Otomatis Telisik · Diekspor {exported_at}", subtitle_style)
     )
 
-    # Ringkasan Dataset + Profil Otomatis
+    # Ringkasan Dataset + Profil Otomatis (pakai Paragraph agar wrapping rapi & escape benar)
     if dataset is not None:
         summary = (dataset.profile_json or {}).get("summary", {})
         meta_rows = [
-            ["Dataset", xml_escape(dataset.filename), "Dimensi", f"{dataset.row_count:,} baris × {dataset.column_count} kolom"],
             [
-                "Missing value",
-                f"{summary.get('missing_columns_count', 0)} kolom",
-                "Outlier (IQR)",
-                f"{summary.get('outlier_rows_count', 0):,} baris",
+                Paragraph("Dataset", meta_label_style),
+                _safe_paragraph(xml_escape(dataset.filename), meta_val_style, dataset.filename),
+                Paragraph("Dimensi", meta_label_style),
+                Paragraph(
+                    f"{dataset.row_count:,} baris × {dataset.column_count} kolom",
+                    meta_val_style,
+                ),
             ],
             [
-                "Duplikat",
-                f"{summary.get('duplicate_rows_count', 0):,} baris",
-                "Korelasi kuat",
-                f"{summary.get('strong_correlations_count', 0)} pasang",
+                Paragraph("Missing value", meta_label_style),
+                Paragraph(f"{summary.get('missing_columns_count', 0)} kolom", meta_val_style),
+                Paragraph("Outlier (IQR)", meta_label_style),
+                Paragraph(f"{summary.get('outlier_rows_count', 0):,} baris", meta_val_style),
+            ],
+            [
+                Paragraph("Duplikat", meta_label_style),
+                Paragraph(f"{summary.get('duplicate_rows_count', 0):,} baris", meta_val_style),
+                Paragraph("Korelasi kuat", meta_label_style),
+                Paragraph(f"{summary.get('strong_correlations_count', 0)} pasang", meta_val_style),
             ],
         ]
         meta_table = Table(meta_rows, colWidths=[3 * cm, 5.5 * cm, 3 * cm, 5.5 * cm])
@@ -399,10 +457,7 @@ async def generate_pdf_bytes(
                 [
                     ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f8fafc")),
                     ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#f8fafc")),
-                    ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
-                    ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
-                    ("FONTSIZE", (0, 0), (-1, -1), 8.5),
-                    ("TEXTCOLOR", (0, 0), (-1, -1), colors.HexColor("#1e293b")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
                     ("PADDING", (0, 0), (-1, -1), 6),
                 ]
@@ -411,7 +466,6 @@ async def generate_pdf_bytes(
         story.append(meta_table)
         story.append(Spacer(1, 0.5 * cm))
 
-    turns = _extract_turns(messages)
     max_img_width = 16.5 * cm
     max_img_height = 10.5 * cm
 
@@ -419,14 +473,14 @@ async def generate_pdf_bytes(
         story.append(Paragraph("Belum ada riwayat pertanyaan analisis pada sesi ini.", body_style))
 
     for idx, turn in enumerate(turns, start=1):
-        story.append(Paragraph(f"{idx}. {xml_escape(turn.question)}", h2_style))
+        story.append(_safe_paragraph(f"{idx}. {xml_escape(turn.question)}", h2_style, turn.question))
 
         if turn.planner_steps:
             plan_text = " · ".join(
                 f"<b>{s.get('step_order', '')})</b> {xml_escape(str(s.get('goal', '')))}"
                 for s in turn.planner_steps
             )
-            story.append(Paragraph(f"<b>Rencana Planner:</b> {plan_text}", body_style))
+            story.append(_safe_paragraph(f"<b>Rencana Planner:</b> {plan_text}", body_style))
 
         for step in turn.coder_steps:
             if options.include_code and step.code:
@@ -441,7 +495,7 @@ async def generate_pdf_bytes(
                 story.append(Spacer(1, 0.2 * cm))
 
             if options.include_charts and step.chart_path:
-                chart_bytes = await load_chart(step.chart_path)
+                chart_bytes = chart_bytes_map.get(step.chart_path)
                 if chart_bytes:
                     try:
                         with PILImage.open(io.BytesIO(chart_bytes)) as pil_img:
@@ -463,40 +517,89 @@ async def generate_pdf_bytes(
 
         if turn.verified is True:
             story.append(
-                Paragraph("✓ Terverifikasi Reviewer: angka cocok dengan hasil eksekusi kode", badge_ok_style)
+                Paragraph(
+                    "[Terverifikasi Reviewer] Angka cocok dengan hasil eksekusi kode",
+                    badge_ok_style,
+                )
             )
 
-        for raw_line in (turn.insight or "").splitlines():
-            clean = raw_line.strip()
+        insight_lines = (turn.insight or "").splitlines()
+        line_idx = 0
+        while line_idx < len(insight_lines):
+            clean = insight_lines[line_idx].strip()
             if not clean:
+                line_idx += 1
                 continue
+
+            # Render tabel Markdown menjadi ReportLab Table rapi
+            if (
+                _is_md_table_row(clean)
+                and line_idx + 1 < len(insight_lines)
+                and _is_md_table_separator(insight_lines[line_idx + 1])
+            ):
+                header_cells = _parse_md_table_cells(clean)
+                col_count = max(len(header_cells), 1)
+                table_data = [
+                    [_safe_paragraph(f"<b>{_md_to_rl_html(c)}</b>", meta_val_style, c) for c in header_cells]
+                ]
+                line_idx += 2
+                while line_idx < len(insight_lines) and _is_md_table_row(insight_lines[line_idx]):
+                    row_cells = _parse_md_table_cells(insight_lines[line_idx])
+                    padded = (row_cells + [""] * col_count)[:col_count]
+                    table_data.append([_safe_paragraph(_md_to_rl_html(c), meta_val_style, c) for c in padded])
+                    line_idx += 1
+                col_width = (17.0 / col_count) * cm
+                md_table = Table(table_data, colWidths=[col_width] * col_count, repeatRows=1)
+                md_table.setStyle(
+                    TableStyle(
+                        [
+                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f1f5f9")),
+                            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                            ("PADDING", (0, 0), (-1, -1), 5),
+                        ]
+                    )
+                )
+                story.append(Spacer(1, 0.15 * cm))
+                story.append(md_table)
+                story.append(Spacer(1, 0.25 * cm))
+                continue
+
             if clean.startswith(("- ", "* ")):
-                story.append(Paragraph(f"• {_md_to_rl_html(clean[2:])}", body_style))
+                story.append(_safe_paragraph(f"• {_md_to_rl_html(clean[2:])}", body_style, clean))
+            elif clean.startswith("#### "):
+                story.append(_safe_paragraph(f"<b>{_md_to_rl_html(clean[5:])}</b>", body_style, clean))
             elif clean.startswith("### "):
-                story.append(Paragraph(f"<b>{_md_to_rl_html(clean[4:])}</b>", body_style))
+                story.append(_safe_paragraph(f"<b>{_md_to_rl_html(clean[4:])}</b>", body_style, clean))
             elif clean.startswith("## "):
-                story.append(Paragraph(f"<b>{_md_to_rl_html(clean[3:])}</b>", body_style))
+                story.append(_safe_paragraph(f"<b>{_md_to_rl_html(clean[3:])}</b>", body_style, clean))
             else:
-                story.append(Paragraph(_md_to_rl_html(clean), body_style))
+                story.append(_safe_paragraph(_md_to_rl_html(clean), body_style, clean))
+            line_idx += 1
 
         if options.include_mentor and turn.mentor_notes:
-            mentor_box = Table(
-                [
-                    [
-                        Paragraph(
-                            f"<b>Mode Mentor — Alasan Langkah Analisis:</b><br/>{_md_to_rl_html(turn.mentor_notes)}",
-                            mentor_style,
-                        )
-                    ]
-                ],
-                colWidths=[17 * cm],
-            )
+            # Multi-row Table agar blok Mode Mentor bisa terbelah lintas halaman tanpa LayoutError
+            mentor_rows = [
+                [Paragraph("<b>Mode Mentor — Alasan Langkah Analisis:</b>", mentor_style)]
+            ]
+            for raw_note_line in turn.mentor_notes.splitlines():
+                note_line = raw_note_line.strip()
+                if not note_line:
+                    continue
+                # Pecah baris sangat panjang menjadi potongan aman agar satu row tidak melebihi 1 halaman
+                for chunk_start in range(0, len(note_line), 900):
+                    chunk = note_line[chunk_start : chunk_start + 900]
+                    mentor_rows.append([_safe_paragraph(_md_to_rl_html(chunk), mentor_style, chunk)])
+            mentor_box = Table(mentor_rows, colWidths=[17 * cm])
             mentor_box.setStyle(
                 TableStyle(
                     [
                         ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fffbeb")),
                         ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#fcd34d")),
-                        ("PADDING", (0, 0), (-1, -1), 8),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                        ("TOPPADDING", (0, 0), (-1, -1), 4),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                     ]
                 )
             )
@@ -507,3 +610,38 @@ async def generate_pdf_bytes(
 
     doc.build(story, onFirstPage=_draw_page_footer, onLaterPages=_draw_page_footer)
     return buffer.getvalue()
+
+
+async def generate_pdf_bytes(
+    *,
+    session: AnalysisSession,
+    dataset: Dataset | None,
+    messages: list[Message],
+    load_chart: ChartLoader,
+    options: ExportOptions,
+) -> bytes:
+    """Bangun laporan PDF rapi (A4) memakai ReportLab secara non-blocking di worker thread."""
+    turns = _extract_turns(messages)
+    chart_bytes_map: dict[str, bytes] = {}
+    if options.include_charts:
+        unique_paths = list(
+            dict.fromkeys(
+                step.chart_path
+                for turn in turns
+                for step in turn.coder_steps
+                if step.chart_path
+            )
+        )
+        for path in unique_paths:
+            raw = await load_chart(path)
+            if raw:
+                chart_bytes_map[path] = raw
+
+    return await asyncio.to_thread(
+        _build_pdf_document_sync,
+        session_title=session.title,
+        dataset=dataset,
+        turns=turns,
+        chart_bytes_map=chart_bytes_map,
+        options=options,
+    )

@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.models.enums import AgentName, ExportFormat, MessageRole, StepStatus
 
@@ -35,6 +35,14 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
 
+    @field_validator("name")
+    @classmethod
+    def validate_name_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Nama lengkap minimal 2 karakter.")
+        return cleaned
+
 
 class LoginRequest(BaseModel):
     email: EmailStr
@@ -51,10 +59,28 @@ class SessionCreateRequest(BaseModel):
     title: str = Field(default="Sesi Analisis Baru", min_length=1, max_length=150)
     mentor_mode: bool = False
 
+    @field_validator("title")
+    @classmethod
+    def validate_title_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Judul sesi tidak boleh kosong.")
+        return cleaned
+
 
 class SessionUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=150)
     mentor_mode: bool | None = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_optional_title_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Judul sesi tidak boleh kosong.")
+        return cleaned
 
 
 class ProfileSummary(BaseModel):
@@ -168,4 +194,5 @@ class ExportOut(BaseModel):
     format: ExportFormat
     file_path: str
     download_url: str | None = None
+    direct_download_url: str | None = None
     created_at: datetime

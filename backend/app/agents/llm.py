@@ -104,6 +104,9 @@ def create_chat_model(
             model=active_model,
             google_api_key=settings.gemini_api_key,
             temperature=temperature,
+            timeout=settings.llm_timeout_seconds,
+            max_retries=settings.llm_max_retries,
+            max_output_tokens=settings.llm_max_output_tokens,
         )
 
     if active_provider == "groq":
@@ -117,6 +120,9 @@ def create_chat_model(
             model=active_model,
             groq_api_key=settings.groq_api_key,
             temperature=temperature,
+            request_timeout=settings.llm_timeout_seconds,
+            max_retries=settings.llm_max_retries,
+            max_tokens=settings.llm_max_output_tokens,
         )
 
     if active_provider == "openrouter":
@@ -131,8 +137,11 @@ def create_chat_model(
             api_key=settings.openrouter_api_key,
             base_url="https://openrouter.ai/api/v1",
             temperature=temperature,
+            request_timeout=settings.llm_timeout_seconds,
+            max_retries=settings.llm_max_retries,
+            max_tokens=settings.llm_max_output_tokens,
             default_headers={
-                "HTTP-Referer": "https://telisik.app",
+                "HTTP-Referer": settings.resolved_frontend_url,
                 "X-Title": "Telisik AI Data Analyst",
             },
         )
@@ -145,6 +154,8 @@ def create_chat_model(
 def extract_message_text(response: Any) -> str:
     """Ekstrak string teks dari berbagai bentuk content LangChain (str atau list of blocks)."""
     content = getattr(response, "content", response)
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -153,6 +164,8 @@ def extract_message_text(response: Any) -> str:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict) and item.get("type") == "text":
-                parts.append(str(item.get("text", "")))
+                text_val = item.get("text")
+                if text_val is not None:
+                    parts.append(str(text_val))
         return "\n".join(parts)
     return str(content)

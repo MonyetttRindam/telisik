@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "telisik-backend"
 version = "0.1.0"
 description = "Backend FastAPI + LangGraph untuk Telisik (AI Data Analyst Agent)"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",
     "uvicorn[standard]>=0.32.0,<1.0.0",
@@ -20,29 +20,29 @@ dependencies = [
     "PyJWT>=2.10.0,<3.0.0",
     "python-multipart>=0.0.18,<1.0.0",
     "httpx>=0.28.0,<1.0.0",
-    "langgraph>=0.2.60",
-    "langchain-core>=0.3.28",
-    "langchain-google-genai>=2.0.8",
-    "langchain-groq>=0.2.3",
-    "langchain-openai>=0.3.0",
-    "e2b-code-interpreter>=1.0.3",
-    "nbformat>=5.10.4",
-    "reportlab>=4.2.5",
-    "pillow>=10.0.0",
+    "langgraph>=0.2.60,<2.0.0",
+    "langchain-core>=0.3.28,<2.0.0",
+    "langchain-google-genai>=2.0.8,<5.0.0",
+    "langchain-groq>=0.2.3,<2.0.0",
+    "langchain-openai>=0.3.0,<2.0.0",
+    "e2b-code-interpreter>=1.0.3,<3.0.0",
+    "nbformat>=5.10.4,<6.0.0",
+    "reportlab>=4.2.5,<6.0.0",
+    "pillow>=10.0.0,<14.0.0",
 ]
 
 [project.optional-dependencies]
 local = [
-    "pandas>=2.2.3",
-    "openpyxl>=3.1.5",
-    "matplotlib>=3.9.2",
-    "seaborn>=0.13.2",
+    "pandas>=2.2.3,<4.0.0",
+    "openpyxl>=3.1.5,<4.0.0",
+    "matplotlib>=3.9.2,<4.0.0",
+    "seaborn>=0.13.2,<1.0.0",
 ]
 dev = [
-    "pytest>=8.3.4",
-    "pytest-asyncio>=0.24.0",
-    "aiosqlite>=0.20.0",
-    "ruff>=0.8.4",
+    "pytest>=8.3.4,<10.0.0",
+    "pytest-asyncio>=0.24.0,<2.0.0",
+    "aiosqlite>=0.20.0,<1.0.0",
+    "ruff>=0.8.4,<1.0.0",
 ]
 
 [tool.vercel]

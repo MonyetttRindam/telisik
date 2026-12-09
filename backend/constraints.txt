@@ -1,0 +1,34 @@
+# Pinned reproducible constraints untuk Telisik Backend (Python 3.11 / 3.12)
+# Dipakai di Docker, GitHub Actions CI, dan setup lokal:
+#   pip install -c constraints.txt -e ".[local,dev]"
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.3
+email-validator==2.4.0
+sqlalchemy==2.1.9
+asyncpg==0.32.0
+alembic==1.20.1
+pwdlib==0.4.2
+argon2-cffi==25.1.0
+PyJWT==2.15.1
+python-multipart==0.0.34
+httpx==0.29.0
+langgraph==1.2.24
+langchain-core==1.8.5
+langchain-google-genai==4.5.3
+langchain-groq==1.2.1
+langchain-openai==1.8.5
+e2b==2.67.0
+e2b-code-interpreter==2.11.13
+nbformat==5.11.1
+reportlab==5.1.3
+pillow==13.0.0
+pandas==3.1.1
+openpyxl==3.1.5
+matplotlib==3.11.2
+seaborn==0.13.2
+pytest==9.2.0
+pytest-asyncio==1.5.0
+aiosqlite==0.22.1
+ruff==0.17.6

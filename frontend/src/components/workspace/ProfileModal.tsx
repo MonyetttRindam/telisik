@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 
 import { formatNumberId } from "@/lib/api";
@@ -17,6 +17,14 @@ export function ProfileModal({ dataset, onClose }: ProfileModalProps) {
   const [tab, setTab] = useState<TabKey>("columns");
   const profile = dataset.profile_json;
 
+  useEffect(() => {
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [onClose]);
+
   if (!profile) return null;
 
   const sampleColumns =
@@ -24,6 +32,9 @@ export function ProfileModal({ dataset, onClose }: ProfileModalProps) {
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="profile-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
       onClick={onClose}
     >
@@ -33,7 +44,9 @@ export function ProfileModal({ dataset, onClose }: ProfileModalProps) {
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
           <div>
-            <h2 className="text-lg font-bold text-slate-950">Profil lengkap dataset</h2>
+            <h2 id="profile-modal-title" className="text-lg font-bold text-slate-950">
+              Profil lengkap dataset
+            </h2>
             <p className="mt-0.5 font-mono text-xs text-slate-500">
               {dataset.filename} · {formatNumberId(dataset.row_count)} baris ·{" "}
               {formatNumberId(dataset.column_count)} kolom
@@ -116,19 +129,19 @@ export function ProfileModal({ dataset, onClose }: ProfileModalProps) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {profile.columns.map((col) => {
-                    const stats = col.stats as Record<string, unknown>;
+                  {profile.columns.map((col, colIdx) => {
+                    const stats = col.stats;
                     const isNumeric = "mean" in stats || "min" in stats;
                     const topValues =
                       !isNumeric && stats?.top_values && typeof stats.top_values === "object"
-                        ? Object.entries(stats.top_values as Record<string, number>)
+                        ? Object.entries(stats.top_values)
                             .slice(0, 3)
                             .map(([k, v]) => `${k} (${v})`)
                             .join(", ")
                         : null;
 
                     return (
-                      <tr key={col.name} className="hover:bg-slate-50">
+                      <tr key={`${col.name}-${colIdx}`} className="hover:bg-slate-50">
                         <td className="py-2.5 pr-4 font-mono font-semibold text-slate-900">
                           {col.name}
                         </td>
@@ -217,8 +230,8 @@ export function ProfileModal({ dataset, onClose }: ProfileModalProps) {
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500">
-                    {sampleColumns.map((col) => (
-                      <th key={col} className="whitespace-nowrap px-3 py-2 font-mono font-semibold">
+                    {sampleColumns.map((col, colIdx) => (
+                      <th key={`${col}-${colIdx}`} className="whitespace-nowrap px-3 py-2 font-mono font-semibold">
                         {col}
                       </th>
                     ))}
@@ -227,9 +240,9 @@ export function ProfileModal({ dataset, onClose }: ProfileModalProps) {
                 <tbody className="divide-y divide-slate-100">
                   {profile.sample_rows.map((row, idx) => (
                     <tr key={idx} className="hover:bg-slate-50">
-                      {sampleColumns.map((col) => (
+                      {sampleColumns.map((col, colIdx) => (
                         <td
-                          key={col}
+                          key={`${col}-${colIdx}`}
                           className="max-w-xs truncate whitespace-nowrap px-3 py-2 font-mono text-slate-700"
                         >
                           {row[col] === null || row[col] === undefined ? (
