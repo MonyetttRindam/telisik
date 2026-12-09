@@ -43,7 +43,12 @@ def _build_session_summary_sync(
     preview_chart_url: str | None = None,
 ) -> SessionSummaryOut:
     latest_dataset = (
-        max(session.datasets, key=lambda d: d.uploaded_at) if session.datasets else None
+        max(
+            enumerate(session.datasets),
+            key=lambda pair: (pair[1].uploaded_at, pair[0]),
+        )[1]
+        if session.datasets
+        else None
     )
     return SessionSummaryOut(
         id=session.id,
